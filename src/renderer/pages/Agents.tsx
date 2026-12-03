@@ -362,6 +362,10 @@ export default function Agents() {
             folderName={
               selectedRun ? folderNames.get(selectedRun.folderId) ?? selectedRun.folderId : undefined
             }
+            onForkedRun={(forkedRun) => {
+              selectRun(forkedRun.id);
+              void loadRuns();
+            }}
           />
         </div>
       </div>
