@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import type { IntegrationAdapter, IntegrationTarget, WorkflowDataEnvelope } from "../../shared/types";
 import { IntegrationRepository } from "../repositories/integrationRepository";
 import { getIntegrationSecrets, setIntegrationStatus } from "../services/integrationService";
@@ -94,6 +94,10 @@ export async function listFeishuTargets(integrationId: string): Promise<Integrat
   return targets;
 }
 
+export function deriveFeishuIdempotencyUuid(idempotencyKey: string): string {
+  return createHash("sha256").update(idempotencyKey).digest("hex").slice(0, 40);
+}
+
 function webhookSignature(secret: string, timestamp: string): string {
   return createHmac("sha256", `${timestamp}\n${secret}`).update("").digest("base64");
 }
@@ -135,7 +139,7 @@ async function sendFeishuTextInternal(input: {
   const token = await tenantToken(adapter);
   const query = new URLSearchParams({
     receive_id_type: "chat_id",
-    uuid: input.idempotencyKey.slice(0, 50),
+    uuid: deriveFeishuIdempotencyUuid(input.idempotencyKey),
   });
   const response = await jsonRequest(`${FEISHU_BASE_URL}/im/v1/messages?${query.toString()}`, {
     method: "POST",
