@@ -1,5 +1,6 @@
 // Agent Service · 单舱 Agent 执行器
 // 业务规则由待办类型、托管策略和权限共同决定；模型配置由 main 进程注入。
+// 当传入 runId / toolRegistry / enableAgentLoop 时，自动启用 Durable ReAct AgentLoop。
 
 import path from "node:path";
 import { chat, type ChatMessage } from "../config/deepseekClient";
@@ -14,6 +15,8 @@ import { getDb } from "../db/client";
 import { getFolderDetail } from "../services/folderService";
 import { listMissingMaterials } from "../services/materialAvailability";
 import { emitWorkflowEvent } from "../workflow/events";
+import type { ToolRegistry } from "../tools/ToolRegistry";
+import { runAgentLoop, type LlmStreamFn } from "./AgentLoop";
 import {
   commitStagedArtifact,
   discardStagedArtifact,
@@ -22,7 +25,13 @@ import {
   type MaterialTaskContext,
   type StagedArtifact,
 } from "./materialTask";
-import type { ArtifactFormat, TaskFolder, Todo, WorkflowRun } from "../../shared/types";
+import type {
+  ArtifactFormat,
+  RuntimeEvent,
+  TaskFolder,
+  Todo,
+  WorkflowRun,
+} from "../../shared/types";
 
 export interface AgentResult {
   folderId: string;
@@ -32,6 +41,9 @@ export interface AgentResult {
   suggestions?: string[];
   usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
   ok: boolean;
+  /** 当运行在 T2/T3 副作用处暂停等待人工审批时为 true */
+  pausedForApproval?: boolean;
+  approvalId?: string;
   error?: string;
   errorCode?: string;
   artifactPath?: string;
@@ -47,6 +59,18 @@ export interface AgentRunOptions {
   /** Agent Run 与 Copilot 共享的模型并发额度。 */
   modelConcurrency?: number;
   modelCapacityKey?: string;
+  /** Phase 1 Durable Runtime 扩展参数（均可选，向后兼容旧调用） */
+  runId?: string;
+  todoId?: string | null;
+  emitRuntimeEvent?: (event: RuntimeEvent) => void;
+  toolRegistry?: ToolRegistry;
+  stateRoot?: string;
+  enableAgentLoop?: boolean;
+  maxSteps?: number;
+  maxToolCallsPerStep?: number;
+  maxTokenBudget?: number;
+  maxWallTimeMs?: number;
+  streamLlm?: LlmStreamFn;
 }
 
 function flattenTodos(todos: Todo[]): Todo[] {
@@ -63,6 +87,14 @@ function flattenTodos(todos: Todo[]): Todo[] {
 
 function nextAgentTodo(folder: TaskFolder): Todo | null {
   return flattenTodos(folder.todos).find((todo) => todo.assignee === "agent" && !todo.done) ?? null;
+}
+
+function resolveTargetTodo(folder: TaskFolder, explicitTodoId?: string | null): Todo | null {
+  if (explicitTodoId) {
+    const matched = flattenTodos(folder.todos).find((todo) => todo.id === explicitTodoId);
+    if (matched) return matched;
+  }
+  return nextAgentTodo(folder);
 }
 
 function formatLabel(format: ArtifactFormat): string {
@@ -238,7 +270,7 @@ export async function runAgentOnce(
     return { folderId, folderName: "(未知)", summary: "任务舱不存在", action: "skip", ok: false, error: "任务舱不存在", errorCode: "FOLDER_NOT_FOUND" };
   }
 
-  const todo = nextAgentTodo(folder);
+  const todo = resolveTargetTodo(folder, options.todoId);
   if ((todo?.agentTaskType === "workflow" || (!todo && folder.agentConfig.strategy === "custom"))) {
     const workflowId = todo?.workflowId ?? folder.agentConfig.workflowId;
     if (!workflowId || !options.runWorkflow) {
@@ -324,42 +356,112 @@ export async function runAgentOnce(
   }
 
   const task = todo ? prepareMaterialTask(folder, todo, options.artifactRoot) : null;
-  const messages: ChatMessage[] = todo && task
-    ? [
-        { role: "system", content: buildTaskSystemPrompt(todo, task.format) },
-        { role: "user", content: buildTaskUserMessage(folder, task) },
-      ]
-    : [
-        { role: "system", content: buildHeartbeatSystemPrompt(folder) },
-        { role: "user", content: buildUserMessage(folder) },
-      ];
+  let systemPrompt = todo && task
+    ? buildTaskSystemPrompt(todo, task.format)
+    : buildHeartbeatSystemPrompt(folder);
+  const userMessage = todo && task
+    ? buildTaskUserMessage(folder, task)
+    : buildUserMessage(folder);
+
   if (folder.agentConfig.permissions.create_subtask && folder.agentConfig.permissions.write) {
-    messages[0] = {
-      ...messages[0],
-      content: `${messages[0].content}\n如果确实需要新增后续事项，可在正文末尾使用 [子任务: 标题]；最多 5 条，不要重复现有待办。`,
-    };
+    systemPrompt = `${systemPrompt}\n如果确实需要新增后续事项，可在正文末尾使用 [子任务: 标题]；最多 5 条，不要重复现有待办。`;
   }
 
+  const shouldUseLoop =
+    options.enableAgentLoop ?? Boolean(options.runId || options.toolRegistry);
+
   try {
-    const result = await withModelCapacity(
-      options.modelCapacityKey ?? `${config.baseUrl}|${config.model}`,
-      options.modelConcurrency ?? 1,
-      () => chat(config, messages, {
+    let resultContent = "";
+    let resultModel = config.model;
+    let resultUsage: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined;
+    let loopArtifactPaths: string[] = [];
+
+    if (shouldUseLoop && options.runId) {
+      const outcome = await runAgentLoop({
+        runId: options.runId,
+        folderId: folder.id,
+        todoId: todo?.id ?? options.todoId ?? null,
+        config,
+        systemPrompt,
+        userMessage,
+        toolRegistry: options.toolRegistry,
+        artifactRoot: options.artifactRoot,
+        stateRoot: options.stateRoot,
         signal: options.signal,
-        timeoutMs: options.requestTimeoutMs,
+        requestTimeoutMs: options.requestTimeoutMs,
         maxTokens: writesArtifact ? 4096 : 1024,
-      }),
-      options.signal,
-    );
-    let artifactPath: string | undefined;
+        modelConcurrency: options.modelConcurrency,
+        modelCapacityKey: options.modelCapacityKey,
+        maxSteps: options.maxSteps,
+        maxToolCallsPerStep: options.maxToolCallsPerStep,
+        maxTokenBudget: options.maxTokenBudget,
+        maxWallTimeMs: options.maxWallTimeMs,
+        emitRuntimeEvent: options.emitRuntimeEvent,
+        notify: options.notify,
+        streamLlm: options.streamLlm,
+      });
+
+      if (outcome.status === "waiting_approval") {
+        return {
+          folderId: folder.id,
+          folderName: folder.name,
+          summary: outcome.approval?.previewText ?? "等待人工审批",
+          action: "waiting_approval",
+          usage: outcome.usage,
+          ok: false,
+          pausedForApproval: true,
+          approvalId: outcome.approval?.id,
+          todoId: todo?.id,
+        };
+      }
+
+      if (outcome.status !== "succeeded") {
+        const errorCode =
+          outcome.errorCode ??
+          (outcome.status === "cancelled" ? "RUN_CANCELLED" : "MODEL_ERROR");
+        const errorMsg = outcome.error ?? "Agent 执行失败";
+        return failure(
+          folder,
+          outcome.status === "cancelled" ? "run_cancelled" : "model_error",
+          `${todo ? "任务执行" : "心跳巡检"}失败：${errorMsg}`,
+          errorCode,
+          todo ?? undefined,
+        );
+      }
+
+      resultContent = outcome.content;
+      resultModel = outcome.model;
+      resultUsage = outcome.usage;
+      loopArtifactPaths = outcome.artifactPaths;
+    } else {
+      const messages: ChatMessage[] = [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userMessage },
+      ];
+      const result = await withModelCapacity(
+        options.modelCapacityKey ?? `${config.baseUrl}|${config.model}`,
+        options.modelConcurrency ?? 1,
+        () => chat(config, messages, {
+          signal: options.signal,
+          timeoutMs: options.requestTimeoutMs,
+          maxTokens: writesArtifact ? 4096 : 1024,
+        }),
+        options.signal,
+      );
+      resultContent = result.content;
+      resultModel = result.model;
+      resultUsage = result.usage;
+    }
+
+    let artifactPath: string | undefined = loopArtifactPaths[loopArtifactPaths.length - 1];
     let stagedArtifact: StagedArtifact | undefined;
     let artifactFinalized = false;
     let createdSubtasks: Array<{ id: string; title: string }> = [];
     const db = getDb();
     db.exec("BEGIN;");
     try {
-      if (writesArtifact && task && todo) {
-        stagedArtifact = stageArtifact(folder, task, result.content);
+      if (writesArtifact && task && todo && !artifactPath) {
+        stagedArtifact = stageArtifact(folder, task, resultContent);
         artifactPath = stagedArtifact.outputPath;
         const materialId = `m-agent-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         MaterialRepository.insert({
@@ -373,16 +475,22 @@ export async function runAgentOnce(
         });
       }
       if (completesTodo && todo) finishTodo(folderId, todo);
-      createdSubtasks = createRequestedSubtasks(folder, todo, result.content);
+      createdSubtasks = createRequestedSubtasks(folder, todo, resultContent);
       if (createdSubtasks.length > 0) recalculateFolderProgress(folderId);
       const action = artifactPath
         ? `完成待办并生成${formatLabel(task!.format)}产物：${path.basename(artifactPath)}`
         : todo?.agentTaskType === "follow_up"
-          ? `生成应用内跟进提醒：${result.content.slice(0, 100)}`
+          ? `生成应用内跟进提醒：${resultContent.slice(0, 100)}`
           : todo
             ? `分析待办：${todo.title}`
-            : `心跳巡检：${result.content.slice(0, 100)}`;
-      writeTimeline(folderId, "agent", action, { todoId: todo?.id, artifactPath, model: result.model, tokens: result.usage?.totalTokens, createdSubtasks: createdSubtasks.map((item) => item.title) });
+            : `心跳巡检：${resultContent.slice(0, 100)}`;
+      writeTimeline(folderId, "agent", action, {
+        todoId: todo?.id,
+        artifactPath,
+        model: resultModel,
+        tokens: resultUsage?.totalTokens,
+        createdSubtasks: createdSubtasks.map((item) => item.title),
+      });
       updateLastAction(folderId);
       if (stagedArtifact) {
         commitStagedArtifact(stagedArtifact);
@@ -396,9 +504,9 @@ export async function runAgentOnce(
     }
 
     if (todo?.agentTaskType === "follow_up") {
-      options.notify?.({ title: folder.name, body: result.content, folderId });
+      options.notify?.({ title: folder.name, body: resultContent, folderId });
     } else if (!todo && folder.agentConfig.strategy === "follow_up" && folder.agentConfig.permissions.notify) {
-      options.notify?.({ title: `${folder.name} · Agent 跟进`, body: result.content, folderId });
+      options.notify?.({ title: `${folder.name} · Agent 跟进`, body: resultContent, folderId });
     }
     if (todo && completesTodo) {
       emitWorkflowEvent({ type: "todo_completed", folderId, todoId: todo.id, text: todo.title, assignee: todo.assignee, timestamp: Date.now() });
@@ -406,16 +514,16 @@ export async function runAgentOnce(
     for (const subtask of createdSubtasks) {
       emitWorkflowEvent({ type: "todo_created", folderId, todoId: subtask.id, text: subtask.title, assignee: "human", timestamp: Date.now() });
     }
-    if (artifactPath) {
+    if (artifactPath && loopArtifactPaths.length === 0) {
       emitWorkflowEvent({ type: "material_added", folderId, text: path.basename(artifactPath), timestamp: Date.now() });
     }
     return {
       folderId,
       folderName: folder.name,
-      summary: artifactPath ? `已生成${formatLabel(task!.format)}产物：${artifactPath}` : result.content,
+      summary: artifactPath ? `已生成${formatLabel(task!.format)}产物：${artifactPath}` : resultContent,
       action: artifactPath ? "artifact_completed" : todo?.agentTaskType === "follow_up" ? "follow_up_completed" : todo ? "task_analyzed" : "heartbeat_llm",
-      suggestions: extractSuggestions(result.content),
-      usage: result.usage,
+      suggestions: extractSuggestions(resultContent),
+      usage: resultUsage,
       ok: true,
       artifactPath,
       todoId: todo?.id,
