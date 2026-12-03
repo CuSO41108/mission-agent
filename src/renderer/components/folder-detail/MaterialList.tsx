@@ -85,7 +85,8 @@ export default function MaterialList({ folderId, materials, onAdd, onRenameNote,
   const [availabilityMessage, setAvailabilityMessage] = useState("");
   const [dragActive, setDragActive] = useState(false);
   const [availability, setAvailability] = useState<Record<string, "available" | "missing">>({});
-  const indexStates = useMissionStore((s) => s.indexStateByFolder[folderId] ?? []);
+  const rawIndexStates = useMissionStore((s) => s.indexStateByFolder[folderId]);
+  const indexStates = useMemo(() => rawIndexStates ?? [], [rawIndexStates]);
   const indexStateByMaterialId = useMemo(
     () => new Map(indexStates.map((item) => [item.materialId, item])),
     [indexStates],

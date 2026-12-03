@@ -114,15 +114,18 @@ export default function RunTraceWaterfall({ run, folderName }: RunTraceWaterfall
   const { text: t } = usePreferences();
   const loadRunSteps = useMissionStore((s) => s.loadRunSteps);
   const openApprovalDrawer = useMissionStore((s) => s.openApprovalDrawer);
-  const steps = useMissionStore((s) => (run ? s.stepsByRunId[run.id] ?? [] : []));
+  const rawSteps = useMissionStore((s) => (run ? s.stepsByRunId[run.id] : undefined));
+  const steps = useMemo(() => rawSteps ?? [], [rawSteps]);
   const loadingSteps = useMissionStore((s) => (run ? Boolean(s.loadingStepsByRunId[run.id]) : false));
   const streamingText = useMissionStore((s) => (run ? s.streamingTextByRunId[run.id] ?? "" : ""));
   const streamingReasoning = useMissionStore((s) =>
     run ? s.streamingReasoningByRunId[run.id] ?? "" : "",
   );
   const liveStatus = useMissionStore((s) => (run ? s.liveRunStatusByRunId[run.id] : undefined));
-  const runPendingApprovals = useMissionStore((s) =>
-    run ? s.pendingApprovals.filter((a) => a.runId === run.id) : [],
+  const pendingApprovals = useMissionStore((s) => s.pendingApprovals);
+  const runPendingApprovals = useMemo(
+    () => (run ? pendingApprovals.filter((a) => a.runId === run.id) : []),
+    [pendingApprovals, run],
   );
 
   const [expandedStepIds, setExpandedStepIds] = useState<Record<string, boolean>>({});

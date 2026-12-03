@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { Component, type ErrorInfo, type ReactNode, useEffect } from "react";
 import { HashRouter as Router, Routes, Route } from "react-router-dom";
 import AppShell from "@/components/layout/AppShell";
 import Dashboard from "@/pages/Dashboard";
@@ -10,6 +10,54 @@ import Agents from "@/pages/Agents";
 import Settings from "@/pages/Settings";
 import { useMissionStore } from "@/store/useMissionStore";
 import { PreferencesProvider } from "@/i18n";
+
+class AppErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("[AppErrorBoundary]", error, info.componentStack);
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="min-h-screen bg-obsidian-950 text-ink flex items-center justify-center p-6">
+        <div className="max-w-lg w-full border border-coral/40 bg-obsidian-850 rounded-lg p-5 space-y-3">
+          <h2 className="text-sm font-semibold text-coral">页面渲染异常</h2>
+          <p className="text-xs text-ink-muted break-words">
+            {this.state.error.message || "未知渲染错误"}
+          </p>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                this.setState({ error: null });
+                window.location.hash = "#/";
+              }}
+              className="btn-primary text-xs"
+            >
+              返回仪表盘
+            </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="btn-ghost text-xs"
+            >
+              重新加载页面
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
 
 const TERMINAL_OR_PAUSE_STATUSES = new Set<string>([
   "waiting_approval",
@@ -143,20 +191,22 @@ export default function App() {
   ]);
 
   return (
-    <PreferencesProvider>
-      <Router>
-        <Routes>
-          <Route element={<AppShell />}>
-            <Route path="/" element={<Dashboard />} />
-            <Route path="/folders" element={<Folders />} />
-            <Route path="/folders/:id" element={<FolderDetail />} />
-            <Route path="/integrations" element={<Integrations />} />
-            <Route path="/workflow" element={<Workflow />} />
-            <Route path="/agents" element={<Agents />} />
-            <Route path="/settings" element={<Settings />} />
-          </Route>
-        </Routes>
-      </Router>
-    </PreferencesProvider>
+    <AppErrorBoundary>
+      <PreferencesProvider>
+        <Router>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path="/" element={<Dashboard />} />
+              <Route path="/folders" element={<Folders />} />
+              <Route path="/folders/:id" element={<FolderDetail />} />
+              <Route path="/integrations" element={<Integrations />} />
+              <Route path="/workflow" element={<Workflow />} />
+              <Route path="/agents" element={<Agents />} />
+              <Route path="/settings" element={<Settings />} />
+            </Route>
+          </Routes>
+        </Router>
+      </PreferencesProvider>
+    </AppErrorBoundary>
   );
 }

@@ -48,7 +48,8 @@ function sourceLabel(source: ContextSearchHit["source"]): string {
 
 export default function ContextIndexPanel({ folderId, materialCount }: ContextIndexPanelProps) {
   const { text: t } = usePreferences();
-  const indexStates = useMissionStore((s) => s.indexStateByFolder[folderId] ?? []);
+  const rawIndexStates = useMissionStore((s) => s.indexStateByFolder[folderId]);
+  const indexStates = useMemo(() => rawIndexStates ?? [], [rawIndexStates]);
   const searchState = useMissionStore((s) => s.searchResultsByFolder[folderId]);
   const isIndexing = useMissionStore((s) => Boolean(s.indexingFolderIds[folderId]));
   const isSearching = useMissionStore((s) => Boolean(s.searchingFolderIds[folderId]));
