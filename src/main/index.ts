@@ -92,6 +92,7 @@ import { AgentRunRepository } from "../core/repositories/agentRunRepository";
 import { WorkflowStepRunRepository } from "../core/repositories/workflowRepository";
 import { agentRunQueue } from "../core/agent";
 import { createIntegrationSecretVault } from "./integrationSecretVault";
+import { createRuntimeBridge, type RuntimeBridge } from "./runtimeBridge";
 import {
   listFeishuTargets,
   renderIntegrationTemplate,
@@ -133,9 +134,16 @@ let registeredShortcut: string | null = null;
 let isQuitting = false;
 // 应用配置（启动时加载，IPC 更新时同步到内存 + 磁盘）
 let appConfig: AppConfig | null = null;
+let runtimeBridge: RuntimeBridge | null = null;
 let disposeWorkflowRuntime: (() => void) | null = null;
 let workflowTimer: ReturnType<typeof setInterval> | null = null;
 let workflowTickRunning = false;
+
+function getAgentArtifactRoot(): string {
+  return getConfig().storage.vaultDir
+    ? path.join(getConfig().storage.vaultDir, "agent-artifacts")
+    : path.join(app.getPath("userData"), "artifacts");
+}
 
 function configPath(): string {
   return path.join(app.getPath("userData"), "config.yaml");
@@ -254,6 +262,7 @@ function deleteModelProfile(profileId: string): AppConfig {
     models: { ...config.models, profiles: config.models.profiles.filter((item) => item.id !== profileId) },
   };
   persistConfig(appConfig);
+  runtimeBridge?.refreshEmbeddingProvider();
   return publicConfig(appConfig);
 }
 
@@ -490,6 +499,7 @@ function updateConfig(partial: Partial<AppConfig>): AppConfig {
   });
   appConfig = hydrateModelProfiles(merged);
   persistConfig(appConfig);
+  runtimeBridge?.refreshEmbeddingProvider();
 
   // 同步运行时状态：快捷键变了就重注册
   // 同步运行时状态：开关变化时启动/停止调度器（不要求窗口处于打开状态）
@@ -626,10 +636,16 @@ function registerIpc(): void {
   // 任务舱
   ipcMain.handle("folder:list", () => getAllFoldersWithDetails());
   ipcMain.handle("folder:get", (_e: unknown, id: string) => getFolderDetail(id));
-  ipcMain.handle("folder:create", (_e, input: Parameters<typeof createFolder>[0]) =>
-    createFolder(input),
-  );
-  ipcMain.handle("folder:delete", (_e, folderId: string) => deleteFolder(folderId));
+  ipcMain.handle("folder:create", (_e, input: Parameters<typeof createFolder>[0]) => {
+    const created = createFolder(input);
+    runtimeBridge?.startWatching(created.id);
+    return created;
+  });
+  ipcMain.handle("folder:delete", (_e, folderId: string) => {
+    const deleted = deleteFolder(folderId);
+    if (deleted) runtimeBridge?.stopWatching(folderId);
+    return deleted;
+  });
 
   // 接口适配器
   ipcMain.handle("integration:list", () => getAllIntegrations());
@@ -736,8 +752,14 @@ function registerIpc(): void {
   // folder 状态变更（归档/暂停/恢复/完成）
   ipcMain.handle(
     "folder:updateStatus",
-    (_e, folderId: string, status: string) =>
-      setFolderStatus(folderId, status as TaskFolder["status"]),
+    (_e, folderId: string, status: string) => {
+      const updated = setFolderStatus(folderId, status as TaskFolder["status"]);
+      if (updated) {
+        if (updated.status === "archived") runtimeBridge?.stopWatching(folderId);
+        else runtimeBridge?.startWatching(folderId);
+      }
+      return updated;
+    },
   );
   // todo 切换完成状态
   ipcMain.handle(
@@ -752,23 +774,31 @@ function registerIpc(): void {
     },
   );
   // 添加材料
-  ipcMain.handle("material:add", (_e, folderId: string, material: unknown) =>
-    addMaterial(folderId, material as Parameters<typeof addMaterial>[1]),
-  );
-  ipcMain.handle("material:updateNote", (_e, folderId: string, materialId: string, content: string) =>
-    updateNoteMaterial(folderId, materialId, content),
-  );
+  ipcMain.handle("material:add", (_e, folderId: string, material: unknown) => {
+    const added = addMaterial(folderId, material as Parameters<typeof addMaterial>[1]);
+    runtimeBridge?.onMaterialChanged(folderId, added.id);
+    return added;
+  });
+  ipcMain.handle("material:updateNote", (_e, folderId: string, materialId: string, content: string) => {
+    const updated = updateNoteMaterial(folderId, materialId, content);
+    runtimeBridge?.onMaterialChanged(folderId, updated.id);
+    return updated;
+  });
   ipcMain.handle(
     "todo:update",
     (_e, folderId: string, todoId: string, input: Parameters<typeof updateTodo>[2]) =>
       updateTodo(folderId, todoId, input),
   );
-  ipcMain.handle("material:renameNote", (_e, folderId: string, materialId: string, name: string) =>
-    renameNoteMaterial(folderId, materialId, name),
-  );
-  ipcMain.handle("material:delete", (_e, folderId: string, materialId: string) =>
-    deleteMaterial(folderId, materialId),
-  );
+  ipcMain.handle("material:renameNote", (_e, folderId: string, materialId: string, name: string) => {
+    const renamed = renameNoteMaterial(folderId, materialId, name);
+    runtimeBridge?.onMaterialChanged(folderId, renamed.id);
+    return renamed;
+  });
+  ipcMain.handle("material:delete", (_e, folderId: string, materialId: string) => {
+    const deleted = deleteMaterial(folderId, materialId);
+    if (deleted) runtimeBridge?.onMaterialDeleted(folderId);
+    return deleted;
+  });
   ipcMain.handle(
     "todo:updateAssignment",
     (_e, folderId: string, todoId: string, input: Parameters<typeof updateTodoAssignment>[2]) =>
@@ -970,13 +1000,19 @@ app.whenReady().then(() => {
   initAppConfig();
   createWindow();
   if (getConfig().system.trayIcon) createTray();
+  runtimeBridge = createRuntimeBridge({
+    ipcMain,
+    getConfig,
+    getUserDataDir: () => app.getPath("userData"),
+    getArtifactRoot: getAgentArtifactRoot,
+    sendToMainWindow,
+  });
+  runtimeBridge.startWatching();
   registerIpc();
   configureAgentRuntime(() => ({
     modelConcurrency: getConfig().agent.maxConcurrentRuns,
     modelCapacityKey: `${getConfig().deepseek.baseUrl}|${getConfig().deepseek.model}`,
-    artifactRoot: getConfig().storage.vaultDir
-      ? path.join(getConfig().storage.vaultDir, "agent-artifacts")
-      : path.join(app.getPath("userData"), "artifacts"),
+    artifactRoot: getAgentArtifactRoot(),
     notify: ({ title, body, folderId }) => {
       sendToMainWindow("agent:event", {
         type: "agent_notification",
@@ -992,37 +1028,43 @@ app.whenReady().then(() => {
       timestamp: Date.now(),
     }),
   }));
-  agentRunQueue.configure(() => ({
-    config: getConfig().deepseek,
-    options: {
-      modelConcurrency: getConfig().agent.maxConcurrentRuns,
-      modelCapacityKey: `${getConfig().deepseek.baseUrl}|${getConfig().deepseek.model}`,
-      requestTimeoutMs: DEEPSEEK_REQUEST_TIMEOUT_MS,
-      artifactRoot: getConfig().storage.vaultDir
-        ? path.join(getConfig().storage.vaultDir, "agent-artifacts")
-        : path.join(app.getPath("userData"), "artifacts"),
-      notify: ({ title, body, folderId }) => {
-        sendToMainWindow("agent:event", {
-          type: "agent_notification",
-          title,
-          body,
+  agentRunQueue.configure(
+    () => ({
+      config: getConfig().deepseek,
+      options: {
+        modelConcurrency: getConfig().agent.maxConcurrentRuns,
+        modelCapacityKey: `${getConfig().deepseek.baseUrl}|${getConfig().deepseek.model}`,
+        requestTimeoutMs: DEEPSEEK_REQUEST_TIMEOUT_MS,
+        artifactRoot: getAgentArtifactRoot(),
+        notify: ({ title, body, folderId }) => {
+          sendToMainWindow("agent:event", {
+            type: "agent_notification",
+            title,
+            body,
+            folderId,
+            timestamp: Date.now(),
+          });
+        },
+        runWorkflow: (workflowId, folderId) => runWorkflow(workflowId, {
+          type: "manual",
           folderId,
           timestamp: Date.now(),
-        });
+        }),
       },
-      runWorkflow: (workflowId, folderId) => runWorkflow(workflowId, {
-        type: "manual",
-        folderId,
+    }),
+    (run) => {
+      sendToMainWindow("agent:event", {
+        type: "agent_run_changed",
+        run,
         timestamp: Date.now(),
-      }),
+      });
     },
-  }), (run) => {
-    sendToMainWindow("agent:event", {
-      type: "agent_run_changed",
-      run,
-      timestamp: Date.now(),
-    });
-  });
+    {
+      onRuntimeEvent: (event) => runtimeBridge?.emitRuntimeEvent(event),
+      toolRegistry: runtimeBridge.toolRegistry,
+      stateRoot: runtimeBridge.stateRoot,
+    },
+  );
   const workflowModelRuntime = createWorkflowModelRuntime({
     resolveProfile: (profileId) => getConfig().models.profiles.find((profile) => profile.id === profileId) ?? null,
     modelConcurrency: () => getConfig().agent.maxConcurrentRuns,
@@ -1115,6 +1157,8 @@ app.on("before-quit", () => {
   disposeWorkflowRuntime = null;
   if (workflowTimer) clearInterval(workflowTimer);
   workflowTimer = null;
+  runtimeBridge?.dispose();
+  runtimeBridge = null;
   closeDatabase();
 });
 
