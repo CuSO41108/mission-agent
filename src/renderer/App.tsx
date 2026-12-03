@@ -11,19 +11,36 @@ import Settings from "@/pages/Settings";
 import { useMissionStore } from "@/store/useMissionStore";
 import { PreferencesProvider } from "@/i18n";
 
+const TERMINAL_OR_PAUSE_STATUSES = new Set<string>([
+  "waiting_approval",
+  "succeeded",
+  "success",
+  "failed",
+  "cancelled",
+  "interrupted",
+  "skipped",
+]);
+
 export default function App() {
-  // 应用启动时从 SQLite 拉取初始数据（Phase 3：folder/integration/workflow）
-  // Copilot 仍是本地演示；任务舱、工作流和 Agent 运行记录均来自 SQLite。
   const loadFromDb = useMissionStore((s) => s.loadFromDb);
+  const loadPendingApprovals = useMissionStore((s) => s.loadPendingApprovals);
   const refreshFolders = useMissionStore((s) => s.refreshFolders);
   const refreshWorkflows = useMissionStore((s) => s.refreshWorkflows);
   const pushNotification = useMissionStore((s) => s.pushNotification);
-  useEffect(() => {
-    void loadFromDb();
-  }, [loadFromDb]);
+  const applyRuntimeEvent = useMissionStore((s) => s.applyRuntimeEvent);
+  const applyApprovalEvent = useMissionStore((s) => s.applyApprovalEvent);
+  const applyContextEvent = useMissionStore((s) => s.applyContextEvent);
 
   useEffect(() => {
-    const unsubscribeAgent = window.missionConsole.onAgentEvent((payload) => {
+    void loadFromDb();
+    void loadPendingApprovals();
+  }, [loadFromDb, loadPendingApprovals]);
+
+  useEffect(() => {
+    const api = window.missionConsole;
+    if (!api) return;
+
+    const unsubscribeAgent = api.onAgentEvent?.((payload) => {
       if (!payload || typeof payload !== "object") return;
       const event = payload as {
         type?: string;
@@ -35,29 +52,95 @@ export default function App() {
       };
       const ids = event.folderId
         ? [event.folderId]
-        : event.results?.flatMap((result) => result.folderId ? [result.folderId] : []) ?? [];
+        : event.results?.flatMap((result) => (result.folderId ? [result.folderId] : [])) ?? [];
       if (ids.length) void refreshFolders(ids);
       if (event.type === "agent_notification" && event.title) {
-        pushNotification({ type: "info", title: event.title, body: event.body, folderId: event.folderId, source: "agent" });
+        pushNotification({
+          type: "info",
+          title: event.title,
+          body: event.body,
+          folderId: event.folderId,
+          source: "agent",
+        });
       }
       if ((event.type === "agent_error" || event.type === "heartbeat_error") && event.error) {
-        pushNotification({ type: "error", title: "Agent 执行失败", body: event.error, folderId: event.folderId, source: "agent" });
+        pushNotification({
+          type: "error",
+          title: "Agent 执行失败",
+          body: event.error,
+          folderId: event.folderId,
+          source: "agent",
+        });
       }
     });
-    const unsubscribeWorkflow = window.missionConsole.onWorkflowEvent((payload) => {
+
+    const unsubscribeWorkflow = api.onWorkflowEvent?.((payload) => {
       if (!payload || typeof payload !== "object") return;
-      const event = payload as { type?: string; folderIds?: string[]; folderId?: string | null; title?: string; body?: string };
+      const event = payload as {
+        type?: string;
+        folderIds?: string[];
+        folderId?: string | null;
+        title?: string;
+        body?: string;
+      };
       void refreshWorkflows();
       if (event.folderIds?.length) void refreshFolders(event.folderIds);
       if (event.type === "notification" && event.title) {
-        pushNotification({ type: "info", title: event.title, body: event.body, folderId: event.folderId ?? undefined, source: "system" });
+        pushNotification({
+          type: "info",
+          title: event.title,
+          body: event.body,
+          folderId: event.folderId ?? undefined,
+          source: "system",
+        });
       }
     });
+
+    const unsubscribeRuntime = api.onRuntimeEvent?.((event) => {
+      if (!event || typeof event !== "object") return;
+      applyRuntimeEvent(event);
+      applyApprovalEvent(event);
+
+      if (event.type === "approval_required") {
+        pushNotification({
+          type: "warn",
+          title: `需要人工审批 · ${event.approval.toolName}`,
+          body: event.approval.previewText,
+          folderId: event.folderId ?? undefined,
+          source: "agent",
+        });
+        return;
+      }
+
+      if (event.type === "run_status_changed" && TERMINAL_OR_PAUSE_STATUSES.has(event.status)) {
+        if (event.folderId) {
+          void refreshFolders([event.folderId]);
+        }
+        if (event.runKind === "workflow") {
+          void refreshWorkflows();
+        }
+      }
+    });
+
+    const unsubscribeContext = api.onContextEvent?.((event) => {
+      if (!event || typeof event !== "object") return;
+      applyContextEvent(event);
+    });
+
     return () => {
-      unsubscribeAgent();
-      unsubscribeWorkflow();
+      unsubscribeAgent?.();
+      unsubscribeWorkflow?.();
+      unsubscribeRuntime?.();
+      unsubscribeContext?.();
     };
-  }, [pushNotification, refreshFolders, refreshWorkflows]);
+  }, [
+    applyApprovalEvent,
+    applyContextEvent,
+    applyRuntimeEvent,
+    pushNotification,
+    refreshFolders,
+    refreshWorkflows,
+  ]);
 
   return (
     <PreferencesProvider>

@@ -7,6 +7,8 @@ import {
   Bot,
   Settings,
   Command,
+  ShieldAlert,
+  ShieldCheck,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { usePreferences } from "@/i18n";
@@ -16,6 +18,8 @@ import { isAgentOnline } from "@/lib/missionStats";
 export default function Sidebar() {
   const { text: t } = usePreferences();
   const activeAgentCount = useMissionStore((state) => state.folders.filter(isAgentOnline).length);
+  const pendingApprovalCount = useMissionStore((state) => state.pendingApprovals.length);
+  const openApprovalDrawer = useMissionStore((state) => state.openApprovalDrawer);
   const nav = [
     { to: "/", label: t("概览", "Overview"), icon: LayoutDashboard },
     { to: "/folders", label: t("任务舱", "Mission folders"), icon: FolderKanban },
@@ -73,6 +77,35 @@ export default function Sidebar() {
 
       {/* 底部状态 */}
       <div className="px-3 py-3 border-t border-obsidian-700 space-y-2">
+        <button
+          type="button"
+          onClick={openApprovalDrawer}
+          className={cn(
+            "w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded border text-[12px] transition-colors",
+            pendingApprovalCount > 0
+              ? "border-amber-500/45 bg-amber-500/10 text-amber-500 hover:bg-amber-500/15"
+              : "border-obsidian-700 bg-obsidian-800 text-ink-muted hover:text-ink hover:bg-obsidian-850",
+          )}
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            {pendingApprovalCount > 0 ? (
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0 text-amber-500" strokeWidth={1.75} />
+            ) : (
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-jade" strokeWidth={1.75} />
+            )}
+            <span className="truncate font-medium">
+              {t("人工审批", "HITL Approvals")}
+            </span>
+          </span>
+          {pendingApprovalCount > 0 ? (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] data-mono font-bold shrink-0">
+              <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse-dot" />
+              {pendingApprovalCount}
+            </span>
+          ) : (
+            <span className="text-[10px] data-mono text-ink-faint">0</span>
+          )}
+        </button>
         <div className="flex items-center justify-between px-2 text-[10px]">
           <span className="text-ink-faint">Agent</span>
           <span className="flex items-center gap-1.5 text-ink-muted">

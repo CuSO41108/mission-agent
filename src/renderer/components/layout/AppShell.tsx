@@ -5,6 +5,7 @@ import Topbar from "./Topbar";
 import CopilotPanel from "./CopilotPanel";
 import CommandPalette from "./CommandPalette";
 import NotificationPanel from "./NotificationPanel";
+import ApprovalDrawer from "@/components/hitl/ApprovalDrawer";
 import { useMissionStore } from "@/store/useMissionStore";
 import { useLocation } from "react-router-dom";
 import { usePreferences } from "@/i18n";
@@ -81,9 +82,10 @@ export default function AppShell() {
         </div>
       </main>
 
-      {/* 全局浮层：命令面板 + 通知抽屉 */}
+      {/* 全局浮层：命令面板 + 通知抽屉 + HITL 审批抽屉 */}
       <CommandPalette />
       <NotificationPanel />
+      <ApprovalDrawer />
     </div>
   );
 }

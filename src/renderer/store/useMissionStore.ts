@@ -18,8 +18,11 @@ import type {
   WorkflowRun,
 } from "@/types";
 import { countTodos } from "@/lib/missionStats";
+import { createHitlSlice, type HitlSlice } from "./slices/hitlSlice";
+import { createTraceSlice, type TraceSlice } from "./slices/traceSlice";
+import { createContextSlice, type ContextSlice } from "./slices/contextSlice";
 
-interface MissionState {
+interface MissionCoreState {
   folders: TaskFolder[];
   integrations: IntegrationAdapter[];
   workflows: WorkflowRule[];
@@ -74,6 +77,8 @@ interface MissionState {
   setCommandPaletteOpen: (open: boolean) => void;
   setNotificationPanelOpen: (open: boolean) => void;
 }
+
+export type MissionState = MissionCoreState & HitlSlice & TraceSlice & ContextSlice;
 
 const genId = () => Math.random().toString(36).slice(2, 9);
 
@@ -194,7 +199,22 @@ function planLocalReply(
   };
 }
 
-export const useMissionStore = create<MissionState>((set, get) => ({
+export const useMissionStore = create<MissionState>()((set, get, api) => ({
+  ...createHitlSlice(
+    set as Parameters<typeof createHitlSlice>[0],
+    get as Parameters<typeof createHitlSlice>[1],
+    api as unknown as Parameters<typeof createHitlSlice>[2],
+  ),
+  ...createTraceSlice(
+    set as Parameters<typeof createTraceSlice>[0],
+    get as Parameters<typeof createTraceSlice>[1],
+    api as unknown as Parameters<typeof createTraceSlice>[2],
+  ),
+  ...createContextSlice(
+    set as Parameters<typeof createContextSlice>[0],
+    get as Parameters<typeof createContextSlice>[1],
+    api as unknown as Parameters<typeof createContextSlice>[2],
+  ),
   // Phase 3：初始为空，由 loadFromDb() 从 SQLite 拉取
   folders: [],
   integrations: [],

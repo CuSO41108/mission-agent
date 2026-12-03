@@ -27,9 +27,20 @@ import type {
   WorkflowStepRun,
   CopilotModelResult,
   CopilotDraft,
+  AgentRunRecord,
+  AgentRunStepRecord,
+  ApprovalRequestRecord,
+  ApprovalDecision,
+  ApprovalResolveResult,
+  MaterialIndexStateRecord,
+  ContextSearchHit,
+  ContextPackManifest,
+  ContextIndexEvent,
+  McpServerConfig,
+  McpServerRecord,
+  RuntimeEvent,
 } from "../shared/types";
 import type { AppConfig } from "../core/config";
-import type { AgentRunRecord } from "../core/agent";
 import type { MaterialAvailabilityItem } from "../core/services/materialAvailability";
 
 const api = {
@@ -194,6 +205,54 @@ const api = {
       { ok: true; run: AgentRunRecord } | { ok: false; error: string }
     >,
 
+  // ============ Phase 1: HITL 审批 ============
+  listPendingApprovals: () =>
+    ipcRenderer.invoke("approval:listPending") as Promise<ApprovalRequestRecord[]>,
+  resolveApproval: (approvalId: string, decision: ApprovalDecision) =>
+    ipcRenderer.invoke("approval:resolve", approvalId, decision) as Promise<ApprovalResolveResult>,
+
+  // ============ Phase 1: Run Trace 与产物切片 ============
+  listRunSteps: (runId: string) =>
+    ipcRenderer.invoke("agent:listRunSteps", runId) as Promise<AgentRunStepRecord[]>,
+  readArtifactSlice: (refPath: string, offset?: number, limit?: number) =>
+    ipcRenderer.invoke("trace:readArtifactSlice", refPath, offset, limit) as Promise<{
+      content: string;
+      truncated: boolean;
+      totalBytes: number;
+    }>,
+
+  // ============ Phase 1: 混合上下文索引与检索 ============
+  searchFolderContext: (
+    folderId: string,
+    query: string,
+    options?: { limit?: number; tokenBudget?: number },
+  ) =>
+    ipcRenderer.invoke("context:searchFolder", folderId, query, options) as Promise<{
+      hits: ContextSearchHit[];
+      manifest?: ContextPackManifest;
+    }>,
+  getFolderIndexState: (folderId: string) =>
+    ipcRenderer.invoke("context:getFolderState", folderId) as Promise<MaterialIndexStateRecord[]>,
+  reindexFolder: (folderId: string) =>
+    ipcRenderer.invoke("context:reindexFolder", folderId) as Promise<{
+      indexed: number;
+      failed: number;
+    }>,
+
+  // ============ Phase 1: MCP Servers ============
+  listMcpServers: () =>
+    ipcRenderer.invoke("mcp:listServers") as Promise<McpServerRecord[]>,
+  upsertMcpServer: (input: McpServerConfig) =>
+    ipcRenderer.invoke("mcp:upsertServer", input) as Promise<McpServerRecord>,
+  deleteMcpServer: (id: string) =>
+    ipcRenderer.invoke("mcp:deleteServer", id) as Promise<boolean>,
+  testMcpServer: (id: string) =>
+    ipcRenderer.invoke("mcp:testServer", id) as Promise<{
+      ok: boolean;
+      toolCount?: number;
+      error?: string;
+    }>,
+
   // ============ Agent 事件订阅（主进程主动推送） ============
   /**
    * 订阅 Agent 推送的事件（心跳开始/完成、错误等）
@@ -208,6 +267,16 @@ const api = {
     const listener = (_event: unknown, payload: unknown) => callback(payload);
     ipcRenderer.on("workflow:event", listener);
     return () => { ipcRenderer.removeListener("workflow:event", listener); };
+  },
+  onRuntimeEvent: (callback: (event: RuntimeEvent) => void) => {
+    const listener = (_event: unknown, payload: RuntimeEvent) => callback(payload);
+    ipcRenderer.on("runtime:event", listener);
+    return () => { ipcRenderer.removeListener("runtime:event", listener); };
+  },
+  onContextEvent: (callback: (event: ContextIndexEvent) => void) => {
+    const listener = (_event: unknown, payload: ContextIndexEvent) => callback(payload);
+    ipcRenderer.on("context:event", listener);
+    return () => { ipcRenderer.removeListener("context:event", listener); };
   },
 };
 

@@ -1,7 +1,16 @@
 import { Link } from "react-router-dom";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { motion } from "framer-motion";
-import { Plus, ChevronRight, Gauge, ListTodo, RefreshCw } from "lucide-react";
+import {
+  Activity,
+  Plus,
+  ChevronRight,
+  Gauge,
+  ListTodo,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+} from "lucide-react";
 import { useMissionStore } from "@/store/useMissionStore";
 import StatStrip from "@/components/dashboard/StatStrip";
 import FocusCard from "@/components/dashboard/FocusCard";
@@ -12,6 +21,7 @@ import { shortTime } from "@/lib/format";
 import { usePreferences } from "@/i18n";
 import { themeAccent } from "@/lib/theme";
 import { cn } from "@/lib/utils";
+import type { AgentRunRecord } from "@/types";
 import {
   activitiesInLast24Hours,
   buildAgentActivities,
@@ -226,57 +236,219 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {/* Agent 活动流 + 适配器状态 */}
+      {/* Agent 活动流 + HITL 待审批队列 & 活跃 Runtime 概览 */}
       <div className="grid grid-cols-12 gap-4">
-        <div className="col-span-12 lg:col-span-8 panel h-[320px]">
+        <div className="col-span-12 lg:col-span-7 panel h-[340px]">
           <AgentFeed activities={activities} />
         </div>
-        <div className="col-span-12 lg:col-span-4 panel h-[320px] p-4">
-          <div className="flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2">
-              <span className="w-1.5 h-1.5 rounded-full bg-phosphor-400" />
-              <h3 className="font-display text-[11px] font-semibold text-ink">
-                {t("适配器状态", "Adapter status")}
-              </h3>
-            </div>
-            <Link
-              to="/integrations"
-              className="text-[10px] data-mono text-ink-faint hover:text-phosphor-400"
-            >
-              {t("管理", "Manage")} →
-            </Link>
-          </div>
-          <AdapterStatusList />
+        <div className="col-span-12 lg:col-span-5 panel h-[340px] flex flex-col overflow-hidden">
+          <RuntimeAndHitlOverview />
         </div>
       </div>
     </div>
   );
 }
 
-function AdapterStatusList() {
+function RuntimeAndHitlOverview() {
   const { text: t } = usePreferences();
-  const integrations = useMissionStore((s) => s.integrations);
+  const pendingApprovals = useMissionStore((s) => s.pendingApprovals);
+  const openApprovalDrawer = useMissionStore((s) => s.openApprovalDrawer);
+  const runtimeVersion = useMissionStore((s) => s.runtimeVersion);
+  const liveRunStatusByRunId = useMissionStore((s) => s.liveRunStatusByRunId);
+  const folders = useMissionStore((s) => s.folders);
+  const [recentRuns, setRecentRuns] = useState<AgentRunRecord[]>([]);
+
+  useEffect(() => {
+    let disposed = false;
+    const api = window.missionConsole;
+    if (!api?.getAgentRuns) return;
+    void api
+      .getAgentRuns(null, 8)
+      .then((list) => {
+        if (!disposed) setRecentRuns(list);
+      })
+      .catch(() => {
+        if (!disposed) setRecentRuns([]);
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [runtimeVersion]);
+
+  const folderNameById = new Map(folders.map((folder) => [folder.id, folder.name]));
+  const runningCount = recentRuns.filter((run) => {
+    const status = liveRunStatusByRunId[run.id]?.status ?? run.status;
+    return status === "running" || status === "queued";
+  }).length;
 
   return (
-    <div className="space-y-2.5">
-      {integrations.slice(0, 6).map((integration) => (
-        <div key={integration.id} className="flex items-center gap-3 border border-white/5 px-2.5 py-2">
-          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
-          <div className="min-w-0 flex-1">
-            <p className="text-[10px] text-ink truncate">{integration.name}</p>
-            <p className="text-[9px] text-ink-faint">{integration.config.provider || integration.type}</p>
+    <div className="flex flex-col h-full">
+      {/* Header */}
+      <div className="px-4 py-3 border-b border-obsidian-700 flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          {pendingApprovals.length > 0 ? (
+            <ShieldAlert className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+          ) : (
+            <Activity className="w-3.5 h-3.5 text-phosphor-400 shrink-0" />
+          )}
+          <h3 className="font-display text-[11px] font-semibold text-ink truncate">
+            {t("HITL 待审批队列 & 活跃 Runtime", "HITL Approvals & Active Runtime")}
+          </h3>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={openApprovalDrawer}
+            className={cn(
+              "text-[10px] data-mono px-2 py-0.5 rounded border transition-colors",
+              pendingApprovals.length > 0
+                ? "border-amber-500/45 bg-amber-500/12 text-amber-500 font-semibold hover:bg-amber-500/20"
+                : "border-obsidian-700 text-ink-muted hover:text-ink",
+            )}
+          >
+            {t("审批抽屉", "HITL")} ({pendingApprovals.length})
+          </button>
+          <Link
+            to="/agents"
+            className="text-[10px] data-mono text-ink-faint hover:text-phosphor-400"
+          >
+            {t("追踪", "Traces")} →
+          </Link>
+        </div>
+      </div>
+
+      {/* Body */}
+      <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
+        {/* HITL Queue Strip */}
+        <div
+          className={cn(
+            "rounded border p-2.5 space-y-2",
+            pendingApprovals.length > 0
+              ? "border-amber-500/40 bg-amber-500/8"
+              : "border-obsidian-700 bg-obsidian-850/50",
+          )}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              {pendingApprovals.length > 0 ? (
+                <>
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse-dot" />
+                  <span className="text-[11px] font-semibold text-amber-500">
+                    {t(
+                      `${pendingApprovals.length} 项高风险操作等待人工审批`,
+                      `${pendingApprovals.length} pending HITL approval(s)`,
+                    )}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <ShieldCheck className="w-3.5 h-3.5 text-jade" />
+                  <span className="text-[11px] font-medium text-ink-muted">
+                    {t("审批队列空闲 · 无阻塞操作", "Approval queue clear")}
+                  </span>
+                </>
+              )}
+            </div>
+            {pendingApprovals.length > 0 && (
+              <button
+                type="button"
+                onClick={openApprovalDrawer}
+                className="text-[10px] font-semibold text-amber-500 hover:underline"
+              >
+                {t("立即处理 →", "Review →")}
+              </button>
+            )}
           </div>
-          <span className="text-[9px] text-amber-500 shrink-0">{t("运行时未接入", "Runtime unavailable")}</span>
+
+          {pendingApprovals.slice(0, 2).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={openApprovalDrawer}
+              className="w-full text-left flex items-center gap-2 px-2 py-1.5 rounded bg-obsidian-800 border border-obsidian-700 hover:border-amber-500/50 transition-colors"
+            >
+              <span
+                className={cn(
+                  "px-1.5 py-0.5 rounded text-[9px] data-mono font-semibold shrink-0",
+                  item.riskTier === "T3"
+                    ? "bg-coral/12 text-coral border border-coral/35"
+                    : "bg-amber-500/12 text-amber-500 border border-amber-500/35",
+                )}
+              >
+                {item.riskTier}
+              </span>
+              <span className="text-[11px] data-mono text-ink font-medium truncate">
+                {item.toolName}
+              </span>
+              <span className="text-[10px] text-ink-faint truncate flex-1">
+                {item.previewText}
+              </span>
+            </button>
+          ))}
         </div>
-      ))}
-      {integrations.length === 0 && (
-        <div className="h-[210px] flex flex-col items-center justify-center text-center px-5 border border-dashed border-white/8">
-          <p className="text-[11px] text-ink-muted">{t("尚未注册适配器", "No adapters registered")}</p>
-          <p className="mt-1 text-[9px] leading-relaxed text-ink-faint">
-            {t("第三方连接运行时尚未接入，这里不会显示模拟流量。", "Third-party runtimes are unavailable, so no simulated traffic is shown.")}
-          </p>
+
+        {/* Active / Recent Runs */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[10px] data-mono text-ink-faint">
+            <span>
+              {t("最近 Runtime 执行", "Recent Runtime Runs")}
+              {runningCount > 0 ? ` · ${runningCount} ACTIVE` : ""}
+            </span>
+            <Link to="/integrations?tab=mcp" className="hover:text-phosphor-500">
+              MCP Servers →
+            </Link>
+          </div>
+
+          {recentRuns.length === 0 ? (
+            <div className="py-6 text-center rounded border border-dashed border-obsidian-700 text-[11px] text-ink-faint">
+              {t(
+                "暂无持久化 Agent Run。可在任务舱中手动触发或启用心跳调度。",
+                "No persisted Agent Runs yet. Trigger a run from a folder or enable heartbeat scheduling.",
+              )}
+            </div>
+          ) : (
+            recentRuns.slice(0, 4).map((run) => {
+              const status = liveRunStatusByRunId[run.id]?.status ?? run.status;
+              return (
+                <Link
+                  key={run.id}
+                  to={`/agents?runId=${run.id}`}
+                  className="flex items-center gap-2.5 px-2.5 py-1.5 rounded border border-obsidian-700 hover:border-phosphor-400/40 bg-obsidian-800 transition-colors"
+                >
+                  <span
+                    className={cn(
+                      "w-1.5 h-1.5 rounded-full shrink-0",
+                      status === "succeeded"
+                        ? "bg-jade"
+                        : status === "running"
+                          ? "bg-phosphor-400 animate-pulse-dot"
+                          : status === "waiting_approval"
+                            ? "bg-amber-500 animate-pulse-dot"
+                            : status === "failed" || status === "interrupted"
+                              ? "bg-coral"
+                              : "bg-ink-faint",
+                    )}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[11px] text-ink truncate">
+                      {folderNameById.get(run.folderId) ?? run.folderId}
+                    </p>
+                    <p className="text-[9px] text-ink-faint truncate">
+                      {run.summary ?? run.error ?? run.source}
+                    </p>
+                  </div>
+                  <span className="text-[9px] data-mono uppercase text-ink-muted shrink-0">
+                    {status}
+                  </span>
+                  <span className="text-[9px] data-mono text-ink-faint shrink-0">
+                    {shortTime(run.queuedAt)}
+                  </span>
+                </Link>
+              );
+            })
+          )}
         </div>
-      )}
+      </div>
     </div>
   );
 }
