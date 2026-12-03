@@ -9,7 +9,7 @@ import type {
   UpsertWorkflowInput,
   WorkflowAction,
   WorkflowActionType,
-} from "../../renderer/types";
+} from "../../shared/types";
 
 const MAX_PROMPT_LENGTH = 2_000;
 const MAX_CONTEXT_LENGTH = 14_000;

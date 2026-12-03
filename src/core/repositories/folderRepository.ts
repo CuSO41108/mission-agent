@@ -1,8 +1,8 @@
 // Folder Repository · 任务舱 CRUD
-// 零 electron 依赖，返回类型复用 renderer/types
+// 零 electron 依赖，返回类型复用 shared/types
 
 import { getDb } from "../db/client";
-import type { TaskFolder, Priority, FolderStatus } from "../../renderer/types";
+import type { TaskFolder, Priority, FolderStatus } from "../../shared/types";
 import { toNumberOrNull, type DbRow } from "./base";
 
 /**

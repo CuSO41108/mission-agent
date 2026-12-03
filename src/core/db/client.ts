@@ -51,6 +51,12 @@ export function initDatabase(options: InitDatabaseOptions): DatabaseSync {
     // journal_mode=WAL 是 SQLite 的标准 pragma，重启后仍生效
     db.exec("PRAGMA journal_mode = WAL;");
 
+    // 写入锁等待超时：防止多协程/并发读取与短事务写入触发 SQLITE_BUSY
+    db.exec("PRAGMA busy_timeout = 5000;");
+
+    // WAL 模式下 synchronous=NORMAL 兼顾性能与崩溃一致性
+    db.exec("PRAGMA synchronous = NORMAL;");
+
     // 开启外键约束：让 ON DELETE CASCADE 真正生效
     // SQLite 默认关闭外键，必须每次连接显式开启
     db.exec("PRAGMA foreign_keys = ON;");

@@ -48,9 +48,11 @@ export default function Settings() {
   const [profileDrafts, setProfileDrafts] = useState<ModelProfile[]>([]);
   const [profileKeys, setProfileKeys] = useState<Record<string, string>>({});
   const [profileTest, setProfileTest] = useState<Record<string, { status: TestStatus; message: string }>>({});
-  // 用于模型连接测试时拿当前表单里的临时值（用户可能还没保存）
+  // 用于模型连接测试与受控草稿编辑，避免每次按键写盘 config.yaml
   const [draftApiKey, setDraftApiKey] = useState("");
   const [draftModel, setDraftModel] = useState("deepseek-chat");
+  const [draftBaseUrl, setDraftBaseUrl] = useState("https://api.deepseek.com");
+  const [draftVaultDir, setDraftVaultDir] = useState("");
   const [draftHeartbeatInterval, setDraftHeartbeatInterval] = useState(60);
   const [draftMaxConcurrentRuns, setDraftMaxConcurrentRuns] = useState(2);
   const [draftShortcut, setDraftShortcut] = useState("");
@@ -65,6 +67,8 @@ export default function Settings() {
       setConfigState(cfg);
       setDraftApiKey("");
       setDraftModel(cfg.deepseek.model);
+      setDraftBaseUrl(cfg.deepseek.baseUrl);
+      setDraftVaultDir(cfg.storage.vaultDir);
       setProfileDrafts(cfg.models.profiles.filter((profile) => profile.id !== "deepseek-default"));
       setDraftHeartbeatInterval(cfg.agent.heartbeatIntervalMin);
       setDraftMaxConcurrentRuns(cfg.agent.maxConcurrentRuns);
@@ -207,13 +211,34 @@ export default function Settings() {
     }
   }
 
+  async function saveBaseUrlIfChanged() {
+    if (!config || draftBaseUrl === config.deepseek.baseUrl) return;
+    const merged = await savePartial({
+      deepseek: { ...config.deepseek, baseUrl: draftBaseUrl },
+    });
+    if (merged) setDraftBaseUrl(merged.deepseek.baseUrl);
+  }
+
+  async function saveVaultDir() {
+    if (!config) return;
+    const merged = await savePartial({
+      storage: { ...config.storage, vaultDir: draftVaultDir },
+    });
+    if (merged) setDraftVaultDir(merged.storage.vaultDir);
+  }
+
   // 测试 OpenAI 兼容模型连接
   async function testConnection() {
     setTestStatus("testing");
     setTestMessage("");
     // 先保存当前 draft，再触发测试（测试用的是落盘后的 config）
     const saved = await savePartial({
-      deepseek: { ...config!.deepseek, apiKey: draftApiKey, model: draftModel },
+      deepseek: {
+        ...config!.deepseek,
+        apiKey: draftApiKey,
+        model: draftModel,
+        baseUrl: draftBaseUrl,
+      },
     });
     if (!saved) {
       setTestStatus("error");
@@ -360,10 +385,9 @@ export default function Settings() {
           <Field label="Base URL">
             <input
               type="text"
-              value={config?.deepseek.baseUrl ?? ""}
-              onChange={(e) =>
-                savePartial({ deepseek: { ...config!.deepseek, baseUrl: e.target.value } })
-              }
+              value={draftBaseUrl}
+              onChange={(e) => setDraftBaseUrl(e.target.value)}
+              onBlur={() => void saveBaseUrlIfChanged()}
               placeholder="https://api.deepseek.com"
               className="input"
             />
@@ -387,6 +411,7 @@ export default function Settings() {
                     ...config!.deepseek,
                     apiKey: draftApiKey,
                     model: draftModel,
+                    baseUrl: draftBaseUrl,
                   },
                 })
               }
@@ -509,15 +534,27 @@ export default function Settings() {
         {/* 2. 仓库目录 */}
         <Section icon={FolderOpen} title={t("仓库目录", "Vault directory")} desc={t("归档文件存储位置", "Location for archived files")} code="FS">
           <Field label={t("路径", "Path")}>
-            <input
-              type="text"
-              value={config?.storage.vaultDir ?? ""}
-              onChange={(e) =>
-                savePartial({ storage: { ...config!.storage, vaultDir: e.target.value } })
-              }
-              placeholder="C:\Users\you\Documents\MissionVault"
-              className="input"
-            />
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={draftVaultDir}
+                onChange={(e) => setDraftVaultDir(e.target.value)}
+                onBlur={() => {
+                  if (config && draftVaultDir !== config.storage.vaultDir) {
+                    void saveVaultDir();
+                  }
+                }}
+                placeholder="C:\Users\you\Documents\MissionVault"
+                className="input flex-1"
+              />
+              <button
+                type="button"
+                onClick={() => void saveVaultDir()}
+                className="btn-ghost"
+              >
+                {t("应用", "Apply")}
+              </button>
+            </div>
           </Field>
           <p className="text-[11px] text-ink-faint">
             {t("留空则使用引用模式：只记录文件原路径，不复制。归档模式下文件会复制到此目录的子文件夹。", "Leave empty to retain source paths without copying files. Archive mode copies files into subfolders here.")}

@@ -4,7 +4,7 @@
 
 import { getDb } from "./client";
 import { mockFolders } from "../../renderer/data/mock";
-import type { TaskFolder } from "../../renderer/types";
+import type { TaskFolder } from "../../shared/types";
 
 /**
  * 执行种子数据写入

@@ -5,7 +5,7 @@
 // 这一层是"业务大脑"——Repository 只管单表 CRUD，Service 管跨表组装
 // 零 electron 依赖，未来 Web 版可复用
 
-import type { TaskFolder, Todo } from "../../renderer/types";
+import type { TaskFolder, Todo } from "../../shared/types";
 import { FolderRepository } from "../repositories/folderRepository";
 import { TodoRepository, type TodoWithParent } from "../repositories/todoRepository";
 import { MaterialRepository } from "../repositories/materialRepository";

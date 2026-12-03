@@ -19,7 +19,7 @@ import type {
   WorkflowCondition,
   WorkflowRule,
   WorkflowRun,
-} from "../../renderer/types";
+} from "../../shared/types";
 import { validateLinearWorkflowGraph, workflowGraph } from "./graph";
 import { UncertainIntegrationStateError } from "../integrations/feishuConnector";
 import {

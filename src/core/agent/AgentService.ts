@@ -22,7 +22,7 @@ import {
   type MaterialTaskContext,
   type StagedArtifact,
 } from "./materialTask";
-import type { ArtifactFormat, TaskFolder, Todo, WorkflowRun } from "../../renderer/types";
+import type { ArtifactFormat, TaskFolder, Todo, WorkflowRun } from "../../shared/types";
 
 export interface AgentResult {
   folderId: string;

@@ -1,7 +1,7 @@
 // Timeline Repository · 时间线 CRUD
 
 import { getDb } from "../db/client";
-import type { TimelineEntry, Actor } from "../../renderer/types";
+import type { TimelineEntry, Actor } from "../../shared/types";
 import { parseJson, type DbRow } from "./base";
 
 export function mapTimeline(row: DbRow): TimelineEntry {

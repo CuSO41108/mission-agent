@@ -1,7 +1,7 @@
 // AgentConfig Repository · Agent 配置 CRUD
 
 import { getDb } from "../db/client";
-import type { AgentConfig, AgentStrategy } from "../../renderer/types";
+import type { AgentConfig, AgentStrategy } from "../../shared/types";
 import { toBool, toNumberOrNull, parseJson, type DbRow } from "./base";
 
 const DEFAULT_PERMISSIONS: AgentConfig["permissions"] = {

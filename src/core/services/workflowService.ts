@@ -2,7 +2,7 @@
 
 import { WorkflowRepository, WorkflowRunRepository } from "../repositories/workflowRepository";
 import { getDb } from "../db/client";
-import type { UpsertWorkflowInput, WorkflowRule, WorkflowRun } from "../../renderer/types";
+import type { UpsertWorkflowInput, WorkflowRule, WorkflowRun } from "../../shared/types";
 import { graphFromLegacy, validateLinearWorkflowGraph } from "../workflow/graph";
 
 export function getAllWorkflows(): WorkflowRule[] {

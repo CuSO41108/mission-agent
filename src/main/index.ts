@@ -21,7 +21,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import type { CopilotDraft, TaskFolder, UpsertIntegrationInput, UpsertWorkflowInput, WorkflowRule } from "../renderer/types";
+import type { CopilotDraft, TaskFolder, UpsertIntegrationInput, UpsertWorkflowInput, WorkflowRule } from "../shared/types";
 import { initDatabase, closeDatabase } from "../core/db/client";
 import { migrateDatabase, getSchemaVersion } from "../core/db/migrate";
 import { seedDatabase } from "../core/db/seed";
@@ -110,8 +110,24 @@ const PRODUCT_NAME = "Mission Console";
 const APP_ID = "com.mission-console.app";
 const DEFAULT_SHORTCUT = process.platform === "darwin" ? "Option+Space" : "Ctrl+Alt+Space";
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const BLOCKED_EXECUTABLE_EXTENSIONS = new Set([
+  ".exe",
+  ".bat",
+  ".cmd",
+  ".ps1",
+  ".vbs",
+  ".msi",
+  ".com",
+  ".scr",
+]);
 
 let mainWindow: BrowserWindow | null = null;
+
+function sendToMainWindow(channel: string, payload: unknown): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
 let tray: Tray | null = null;
 let registeredShortcut: string | null = null;
 let isQuitting = false;
@@ -291,9 +307,13 @@ function createWindow(): void {
     mainWindow = null;
   });
 
-  // 外部链接用系统浏览器打开
+  // 外部链接仅允许 http/https 协议用系统浏览器打开，阻断 file:// 等危险协议
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url);
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    } else {
+      console.warn(`[security] 已拦截非 HTTP(S) 外部链接：${url}`);
+    }
     return { action: "deny" };
   });
 
@@ -335,11 +355,9 @@ function createTray(): void {
       {
         label: "立即执行心跳",
         click: () => {
-          if (mainWindow) {
-            void runTickOnce(getConfig, mainWindow).catch((err) => {
-              console.error("[scheduler] 托盘手动心跳失败：", err);
-            });
-          }
+          void runTickOnce(getConfig, () => mainWindow).catch((err) => {
+            console.error("[scheduler] 托盘手动心跳失败：", err);
+          });
         },
       },
       { type: "separator" },
@@ -474,9 +492,9 @@ function updateConfig(partial: Partial<AppConfig>): AppConfig {
   persistConfig(appConfig);
 
   // 同步运行时状态：快捷键变了就重注册
-  // 同步运行时状态：开关变化时启动/停止固定的每小时调度器
-  if (partial.agent && mainWindow) {
-    startScheduler(getConfig, mainWindow);
+  // 同步运行时状态：开关变化时启动/停止调度器（不要求窗口处于打开状态）
+  if (partial.agent) {
+    startScheduler(getConfig, () => mainWindow);
     agentRunQueue.notifyRuntimeChanged();
   }
   if (partial.system?.trayIcon !== undefined) {
@@ -801,6 +819,13 @@ function registerIpc(): void {
     if (getMaterialAvailability(material) === "missing") {
       return { ok: false, error: "源文件已在外部移动或删除；可从材料库移除此失效引用。" };
     }
+    const ext = path.extname(target).toLowerCase();
+    if (BLOCKED_EXECUTABLE_EXTENSIONS.has(ext)) {
+      return {
+        ok: false,
+        error: `出于安全限制，不允许直接执行 ${ext} 可执行文件，请使用「在文件夹中定位」查看。`,
+      };
+    }
     const error = await shell.openPath(target);
     return error ? { ok: false, error } : { ok: true };
   });
@@ -839,8 +864,7 @@ function registerIpc(): void {
   // 手动触发一次心跳
   ipcMain.handle("agent:triggerHeartbeat", async () => {
     try {
-      if (!mainWindow) throw new Error("主窗口尚未初始化");
-      const result = await runTickOnce(getConfig, mainWindow);
+      const result = await runTickOnce(getConfig, () => mainWindow);
       return {
         ok: true,
         scanned: result.scanned,
@@ -858,8 +882,7 @@ function registerIpc(): void {
   // 手动触发单个舱体的 Agent
   ipcMain.handle("agent:runOnce", async (_e, folderId: string) => {
     try {
-      if (!mainWindow) throw new Error("主窗口尚未初始化");
-      const result = await runFolderOnce(getConfig, mainWindow, folderId);
+      const result = await runFolderOnce(getConfig, () => mainWindow, folderId);
       return { ok: result.ok, summary: result.summary, error: result.error };
     } catch (err) {
       return {
@@ -955,15 +978,13 @@ app.whenReady().then(() => {
       ? path.join(getConfig().storage.vaultDir, "agent-artifacts")
       : path.join(app.getPath("userData"), "artifacts"),
     notify: ({ title, body, folderId }) => {
-      if (!mainWindow?.isDestroyed()) {
-        mainWindow?.webContents.send("agent:event", {
-          type: "agent_notification",
-          title,
-          body,
-          folderId,
-          timestamp: Date.now(),
-        });
-      }
+      sendToMainWindow("agent:event", {
+        type: "agent_notification",
+        title,
+        body,
+        folderId,
+        timestamp: Date.now(),
+      });
     },
     runWorkflow: (workflowId, folderId) => runWorkflow(workflowId, {
       type: "manual",
@@ -981,15 +1002,13 @@ app.whenReady().then(() => {
         ? path.join(getConfig().storage.vaultDir, "agent-artifacts")
         : path.join(app.getPath("userData"), "artifacts"),
       notify: ({ title, body, folderId }) => {
-        if (!mainWindow?.isDestroyed()) {
-          mainWindow.webContents.send("agent:event", {
-            type: "agent_notification",
-            title,
-            body,
-            folderId,
-            timestamp: Date.now(),
-          });
-        }
+        sendToMainWindow("agent:event", {
+          type: "agent_notification",
+          title,
+          body,
+          folderId,
+          timestamp: Date.now(),
+        });
       },
       runWorkflow: (workflowId, folderId) => runWorkflow(workflowId, {
         type: "manual",
@@ -998,27 +1017,25 @@ app.whenReady().then(() => {
       }),
     },
   }), (run) => {
-    if (!mainWindow?.isDestroyed()) {
-      mainWindow.webContents.send("agent:event", {
-        type: "agent_run_changed",
-        run,
-        timestamp: Date.now(),
-      });
-    }
+    sendToMainWindow("agent:event", {
+      type: "agent_run_changed",
+      run,
+      timestamp: Date.now(),
+    });
   });
   const workflowModelRuntime = createWorkflowModelRuntime({
     resolveProfile: (profileId) => getConfig().models.profiles.find((profile) => profile.id === profileId) ?? null,
-    modelConcurrency: getConfig().agent.maxConcurrentRuns,
+    modelConcurrency: () => getConfig().agent.maxConcurrentRuns,
     stateRoot: path.join(app.getPath("userData"), "workflow-state"),
-    artifactRoot: getConfig().storage.vaultDir
-      ? path.join(getConfig().storage.vaultDir, "workflow-artifacts")
-      : path.join(app.getPath("userData"), "workflow-artifacts"),
+    artifactRoot: () =>
+      getConfig().storage.vaultDir
+        ? path.join(getConfig().storage.vaultDir, "workflow-artifacts")
+        : path.join(app.getPath("userData"), "workflow-artifacts"),
   });
   disposeWorkflowRuntime = registerWorkflowRuntime({
     ...workflowModelRuntime,
     runAgent: async (folderId) => {
-      if (!mainWindow) return { ok: false, error: "主窗口尚未初始化" };
-      const result = await runFolderOnce(getConfig, mainWindow, folderId, "workflow");
+      const result = await runFolderOnce(getConfig, () => mainWindow, folderId, "workflow");
       return { ok: result.ok, summary: result.summary, error: result.error };
     },
     sendIntegrationMessage: async ({ node, input, idempotencyKey }) => {
@@ -1038,22 +1055,18 @@ app.whenReady().then(() => {
       };
     },
     notify: (payload) => {
-      if (!mainWindow?.isDestroyed()) {
-        mainWindow?.webContents.send("workflow:event", {
-          type: "notification",
-          ...payload,
-          timestamp: Date.now(),
-        });
-      }
+      sendToMainWindow("workflow:event", {
+        type: "notification",
+        ...payload,
+        timestamp: Date.now(),
+      });
     },
     changed: (folderIds) => {
-      if (!mainWindow?.isDestroyed()) {
-        mainWindow?.webContents.send("workflow:event", {
-          type: "changed",
-          folderIds,
-          timestamp: Date.now(),
-        });
-      }
+      sendToMainWindow("workflow:event", {
+        type: "changed",
+        folderIds,
+        timestamp: Date.now(),
+      });
     },
   });
   workflowTimer = setInterval(() => {
@@ -1061,8 +1074,8 @@ app.whenReady().then(() => {
     workflowTickRunning = true;
     void runDueScheduledWorkflows()
       .then((runs) => {
-        if (runs.length && !mainWindow?.isDestroyed()) {
-          mainWindow?.webContents.send("workflow:event", { type: "runs_completed", runs, timestamp: Date.now() });
+        if (runs.length) {
+          sendToMainWindow("workflow:event", { type: "runs_completed", runs, timestamp: Date.now() });
         }
       })
       .catch((error) => console.error("[workflow] 定时工作流执行失败：", error))
@@ -1070,10 +1083,8 @@ app.whenReady().then(() => {
   }, 60_000);
   // 注册配置中的快捷键（用户可能在设置页改过）
   registerShortcut(getConfig().system.globalShortcut || DEFAULT_SHORTCUT);
-  // 启动心跳调度器（按配置的间隔与开关）
-  if (mainWindow) {
-    startScheduler(getConfig, mainWindow);
-  }
+  // 启动心跳调度器（按配置的间隔与开关，不依赖窗口句柄存活）
+  startScheduler(getConfig, () => mainWindow);
 });
 
 // 单实例：第二个实例尝试启动时唤起窗口
@@ -1110,4 +1121,8 @@ app.on("before-quit", () => {
 // 防止后台静默崩溃
 process.on("uncaughtException", (err) => {
   console.error("[uncaught]", err);
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[unhandledRejection]", reason);
 });

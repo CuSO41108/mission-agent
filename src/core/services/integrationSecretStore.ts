@@ -1,4 +1,4 @@
-import type { IntegrationSecretKey } from "../../renderer/types";
+import type { IntegrationSecretKey } from "../../shared/types";
 
 export type IntegrationSecrets = Partial<Record<IntegrationSecretKey, string>>;
 

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Assignee, FolderStatus, WorkflowTriggerType } from "../../renderer/types";
+import type { Assignee, FolderStatus, WorkflowTriggerType } from "../../shared/types";
 
 export interface WorkflowEvent {
   type: WorkflowTriggerType;

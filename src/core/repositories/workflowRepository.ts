@@ -10,7 +10,7 @@ import type {
   WorkflowStepRun,
   WorkflowStepStatus,
   WorkflowTrigger,
-} from "../../renderer/types";
+} from "../../shared/types";
 import { toBool, toNumberOrNull, parseJson, type DbRow } from "./base";
 import { graphFromLegacy } from "../workflow/graph";
 

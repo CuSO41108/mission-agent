@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import type { IntegrationAdapter, IntegrationTarget, WorkflowDataEnvelope } from "../../renderer/types";
+import type { IntegrationAdapter, IntegrationTarget, WorkflowDataEnvelope } from "../../shared/types";
 import { IntegrationRepository } from "../repositories/integrationRepository";
 import { getIntegrationSecrets, setIntegrationStatus } from "../services/integrationService";
 

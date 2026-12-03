@@ -31,8 +31,16 @@ let lastRunFinishedAt: number | null = null;
 let lastError: string | null = null;
 
 type ConfigProvider = () => AppConfig;
+export type WindowTarget = BrowserWindow | null | (() => BrowserWindow | null);
 type RuntimeOptionsProvider = () => Pick<AgentRunOptions, "artifactRoot" | "notify" | "runWorkflow" | "modelConcurrency" | "modelCapacityKey">;
 let runtimeOptionsProvider: RuntimeOptionsProvider = () => ({});
+
+function emitAgentEvent(target: WindowTarget, payload: Record<string, unknown>): void {
+  const win = typeof target === "function" ? target() : target;
+  if (win && !win.isDestroyed()) {
+    win.webContents.send("agent:event", payload);
+  }
+}
 
 export function configureAgentRuntime(provider: RuntimeOptionsProvider): void {
   runtimeOptionsProvider = provider;
@@ -105,11 +113,11 @@ function finishRun(
  *
  * 按用户配置的分钟间隔递归调度。回调触发时再读取最新配置，避免闭包持有旧 key/model。
  * @param getConfig 获取当前最新配置
- * @param win 用于推送事件的 BrowserWindow
+ * @param win 可选 BrowserWindow 或动态 getter；窗口关闭到托盘时后台任务仍照常执行
  */
 export function startScheduler(
   getConfig: ConfigProvider,
-  win: BrowserWindow,
+  win: WindowTarget = null,
 ): void {
   stopScheduler();
 
@@ -121,7 +129,7 @@ export function startScheduler(
   scheduleNext(getConfig, win);
 }
 
-function scheduleNext(getConfig: ConfigProvider, win: BrowserWindow): void {
+function scheduleNext(getConfig: ConfigProvider, win: WindowTarget): void {
   const snapshot = readHeartbeatConfig(getConfig);
   if (!snapshot.enabled) return;
 
@@ -161,22 +169,20 @@ export function stopScheduler(): void {
  */
 export async function runTickOnce(
   getConfig: ConfigProvider,
-  win: BrowserWindow,
+  win: WindowTarget = null,
   source: "scheduled" | "manual_all" = "manual_all",
 ): Promise<TickResult> {
   const { runId, controller, timeout, didTimeout } = beginRun(source);
   const config = readHeartbeatConfig(getConfig);
   console.log(`[scheduler] 开始心跳巡检（${runId}）...`);
 
-  // 推送开始事件
-  if (!win.isDestroyed()) {
-    win.webContents.send("agent:event", {
-      type: "heartbeat_start",
-      runId,
-      source,
-      timestamp: Date.now(),
-    });
-  }
+  // 推送开始事件（仅当窗口存活时）
+  emitAgentEvent(win, {
+    type: "heartbeat_start",
+    runId,
+    source,
+    timestamp: Date.now(),
+  });
 
   try {
     const result = await tick(config.deepseek, {
@@ -199,32 +205,30 @@ export async function runTickOnce(
     );
 
     // 推送完成事件（含每个舱体的结果）
-    if (!win.isDestroyed()) {
-      win.webContents.send("agent:event", {
-        type: "heartbeat_done",
-        runId,
-        source,
-        status: outcome,
-        timestamp: result.timestamp,
-        scanned: result.scanned,
-        executed: result.executed,
-        succeeded: result.succeeded,
-        failed: result.failed,
-        durationMs: result.durationMs,
-        results: result.results,
-      });
+    emitAgentEvent(win, {
+      type: "heartbeat_done",
+      runId,
+      source,
+      status: outcome,
+      timestamp: result.timestamp,
+      scanned: result.scanned,
+      executed: result.executed,
+      succeeded: result.succeeded,
+      failed: result.failed,
+      durationMs: result.durationMs,
+      results: result.results,
+    });
 
-      // 每个 failed 的舱体单独推一个 warn 通知
-      for (const r of result.results.filter((r) => !r.ok)) {
-        win.webContents.send("agent:event", {
-          type: "agent_error",
-          folderId: r.folderId,
-          folderName: r.folderName,
-          error: r.error,
-          summary: r.summary,
-          timestamp: Date.now(),
-        });
-      }
+    // 每个 failed 的舱体单独推一个 warn 通知
+    for (const r of result.results.filter((r) => !r.ok)) {
+      emitAgentEvent(win, {
+        type: "agent_error",
+        folderId: r.folderId,
+        folderName: r.folderName,
+        error: r.error,
+        summary: r.summary,
+        timestamp: Date.now(),
+      });
     }
 
     finishRun(
@@ -242,15 +246,13 @@ export async function runTickOnce(
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     console.error(`[scheduler] 心跳异常：`, errorMsg);
-    if (!win.isDestroyed()) {
-      win.webContents.send("agent:event", {
-        type: "heartbeat_error",
-        runId,
-        source,
-        error: errorMsg,
-        timestamp: Date.now(),
-      });
-    }
+    emitAgentEvent(win, {
+      type: "heartbeat_error",
+      runId,
+      source,
+      error: errorMsg,
+      timestamp: Date.now(),
+    });
     finishRun(timeout, controller.signal.aborted ? "cancelled" : "failed", errorMsg);
     throw err;
   }
@@ -259,20 +261,18 @@ export async function runTickOnce(
 /** 手动执行单个任务舱，复用全局防重入、最新配置、状态与超时控制。 */
 export async function runFolderOnce(
   getConfig: ConfigProvider,
-  win: BrowserWindow,
+  win: WindowTarget,
   folderId: string,
   runSource: Extract<AgentRunSource, "manual" | "workflow"> = "manual",
 ): Promise<AgentResult> {
   const { runId, controller, timeout, didTimeout, updatesSchedulerState } = beginRun("manual_folder");
   const config = readHeartbeatConfig(getConfig);
-  if (!win.isDestroyed()) {
-    win.webContents.send("agent:event", {
-      type: "agent_manual_start",
-      runId,
-      folderId,
-      timestamp: Date.now(),
-    });
-  }
+  emitAgentEvent(win, {
+    type: "agent_manual_start",
+    runId,
+    folderId,
+    timestamp: Date.now(),
+  });
 
   try {
     const result = await runFolderAgent(folderId, config.deepseek, {
@@ -289,16 +289,14 @@ export async function runFolderOnce(
         : result.ok
           ? "succeeded"
           : "failed";
-    if (!win.isDestroyed()) {
-      win.webContents.send("agent:event", {
-        type: "agent_manual_done",
-        runId,
-        folderId,
-        status: outcome,
-        result,
-        timestamp: Date.now(),
-      });
-    }
+    emitAgentEvent(win, {
+      type: "agent_manual_done",
+      runId,
+      folderId,
+      status: outcome,
+      result,
+      timestamp: Date.now(),
+    });
     finishRun(timeout, outcome, result.error, updatesSchedulerState);
     return result;
   } catch (err) {

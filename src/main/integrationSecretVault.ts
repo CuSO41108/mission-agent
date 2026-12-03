@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { safeStorage } from "electron";
-import type { IntegrationSecretKey } from "../renderer/types";
+import type { IntegrationSecretKey } from "../shared/types";
 import type { IntegrationSecretStore, IntegrationSecrets } from "../core/services/integrationSecretStore";
 
 type VaultData = Record<string, IntegrationSecrets>;

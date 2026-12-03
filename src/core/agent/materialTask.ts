@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ArtifactFormat, Material, TaskFolder, Todo } from "../../renderer/types";
+import type { ArtifactFormat, Material, TaskFolder, Todo } from "../../shared/types";
 
 const TEXT_EXTENSIONS = new Set([".json", ".txt", ".md", ".csv", ".yaml", ".yml"]);
 const MAX_FILE_CHARS = 80_000;

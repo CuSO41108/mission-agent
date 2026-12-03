@@ -22,7 +22,7 @@ import type {
   Material,
   FolderStatus,
   WorkflowRule,
-} from "../../renderer/types";
+} from "../../shared/types";
 
 const genId = () =>
   `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;

@@ -27,7 +27,7 @@ import type {
   WorkflowStepRun,
   CopilotModelResult,
   CopilotDraft,
-} from "../renderer/types";
+} from "../shared/types";
 import type { AppConfig } from "../core/config";
 import type { AgentRunRecord } from "../core/agent";
 import type { MaterialAvailabilityItem } from "../core/services/materialAvailability";

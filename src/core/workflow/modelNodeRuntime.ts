@@ -4,7 +4,7 @@ import { chat, type ChatContentPart, type ModelProfile } from "../config";
 import { withModelCapacity } from "../agent/modelCapacity";
 import { getFolderDetail } from "../services/folderService";
 import { addMaterial } from "../services/mutationService";
-import type { Material, WorkflowDataEnvelope, WorkflowGraphNode } from "../../renderer/types";
+import type { Material, WorkflowDataEnvelope, WorkflowGraphNode } from "../../shared/types";
 
 const MAX_IMAGES_PER_REQUEST = 10;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -12,9 +12,9 @@ const MAX_INLINE_OUTPUT_BYTES = 256 * 1024;
 
 export interface WorkflowModelRuntimeOptions {
   resolveProfile: (profileId: string) => ModelProfile | null;
-  modelConcurrency: number;
+  modelConcurrency: number | (() => number);
   stateRoot: string;
-  artifactRoot: string;
+  artifactRoot: string | (() => string);
 }
 
 interface AgentNodeRequest {
@@ -156,6 +156,15 @@ function externalizeLargeOutput(
 }
 
 export function createWorkflowModelRuntime(options: WorkflowModelRuntimeOptions) {
+  const resolveConcurrency = (): number =>
+    typeof options.modelConcurrency === "function"
+      ? options.modelConcurrency()
+      : options.modelConcurrency;
+  const resolveArtifactRoot = (): string =>
+    typeof options.artifactRoot === "function"
+      ? options.artifactRoot()
+      : options.artifactRoot;
+
   return {
     runAgentNode: async (request: AgentNodeRequest) => {
       const agent = request.node.config.agent;
@@ -179,7 +188,7 @@ export function createWorkflowModelRuntime(options: WorkflowModelRuntimeOptions)
       ];
       const { value: result, attempts } = await callModelWithRetry(agent.retryCount ?? 1, () => withModelCapacity(
           `workflow-model:${profile.id}`,
-          options.modelConcurrency,
+          resolveConcurrency(),
           () => chat(profile, [
             { role: "system", content: agent.role },
             { role: "user", content },
@@ -208,7 +217,7 @@ export function createWorkflowModelRuntime(options: WorkflowModelRuntimeOptions)
       if (!request.folderId) throw new Error(`保存产物节点“${request.node.label}”必须选择或继承任务舱`);
       const format = request.node.config.artifactFormat ?? "markdown";
       const extension = format === "markdown" ? "md" : format === "json" ? "json" : "txt";
-      const folderDirectory = path.join(options.artifactRoot, safeSegment(request.folderId, "folder"));
+      const folderDirectory = path.join(resolveArtifactRoot(), safeSegment(request.folderId, "folder"));
       fs.mkdirSync(folderDirectory, { recursive: true });
       const baseName = safeSegment(request.node.config.artifactName || request.node.label, "workflow-output");
       const outputPath = path.join(folderDirectory, `${baseName}-${safeSegment(request.runId, "run")}.${extension}`);

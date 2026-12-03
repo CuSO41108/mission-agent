@@ -6,7 +6,7 @@ import type {
   WorkflowGraphNode,
   WorkflowGraphNodeType,
   WorkflowRule,
-} from "../../renderer/types";
+} from "../../shared/types";
 
 function edgeId(sourceNodeId: string, targetNodeId: string): string {
   return `edge-${sourceNodeId}-${targetNodeId}`;

@@ -11,7 +11,7 @@ import {
   writeArtifact,
 } from "../src/core/agent/materialTask";
 import { countTodos, isAgentOnline } from "../src/renderer/lib/missionStats";
-import type { ArtifactFormat, TaskFolder, Todo } from "../src/renderer/types";
+import type { ArtifactFormat, TaskFolder, Todo } from "../src/shared/types";
 
 test("Agent prompt 包含任务舱的真实待办和材料", () => {
   const folder: TaskFolder = {
