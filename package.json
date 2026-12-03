@@ -24,14 +24,15 @@
     "dev": "electron-vite dev",
     "build": "npm run typecheck && electron-vite build",
     "test": "npm run test:unit && npm run test:integration",
-    "test:unit": "esbuild tests/agentContext.test.ts tests/copilotService.test.ts tests/modelCapacity.test.ts tests/modelConnection.test.ts tests/runtimeBridge.test.ts --bundle --platform=node --format=esm --packages=external --outdir=out/test && node --test tests/schedulerPolicy.test.ts out/test/agentContext.test.js out/test/copilotService.test.js out/test/modelCapacity.test.js out/test/modelConnection.test.js out/test/runtimeBridge.test.js",
-    "test:integration": "esbuild tests/localCrud.integration.test.ts tests/schemaV9.migration.test.ts tests/schemaV10.migration.test.ts tests/hybridContext.test.ts tests/agentLoop.test.ts --bundle --platform=node --format=esm --packages=external --outdir=out/test && node --test out/test/localCrud.integration.test.js out/test/schemaV9.migration.test.js out/test/schemaV10.migration.test.js out/test/hybridContext.test.js out/test/agentLoop.test.js",
+    "test:unit": "esbuild tests/agentContext.test.ts tests/copilotService.test.ts tests/modelCapacity.test.ts tests/modelConnection.test.ts tests/runtimeBridge.test.ts tests/modelRouter.test.ts --bundle --platform=node --format=esm --packages=external --outdir=out/test && node --test tests/schedulerPolicy.test.ts out/test/agentContext.test.js out/test/copilotService.test.js out/test/modelCapacity.test.js out/test/modelConnection.test.js out/test/runtimeBridge.test.js out/test/modelRouter.test.js",
+    "test:integration": "esbuild tests/localCrud.integration.test.ts tests/schemaV9.migration.test.ts tests/schemaV10.migration.test.ts tests/hybridContext.test.ts tests/agentLoop.test.ts tests/dagAndFork.test.ts tests/p2Integration.test.ts --bundle --platform=node --format=esm --packages=external --outdir=out/test && node --test out/test/localCrud.integration.test.js out/test/schemaV9.migration.test.js out/test/schemaV10.migration.test.js out/test/hybridContext.test.js out/test/agentLoop.test.js out/test/dagAndFork.test.js out/test/p2Integration.test.js",
     "typecheck": "tsc --noEmit",
     "preview": "electron-vite preview",
     "lint": "eslint .",
     "check": "tsc --noEmit",
     "prepare": "electron-vite build",
-    "package:check": "node scripts/package-check.mjs"
+    "package:check": "node scripts/package-check.mjs",
+    "test:smoke": "node scripts/electron-smoke.cjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.1",

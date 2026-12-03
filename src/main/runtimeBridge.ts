@@ -14,17 +14,25 @@ import {
   type ContextEngine,
   type EmbeddingProvider,
 } from "../core/context";
-import { agentRunQueue } from "../core/agent";
+import { agentRunQueue, forkAgentRun } from "../core/agent";
 import { mcpClientManager, type McpClientManager } from "../core/mcp/McpClientManager";
+import { modelRouter as defaultModelRouter, type ModelRouter } from "../core/models";
 import {
   AgentRunStepRepository,
   ApprovalRepository,
   McpServerRepository,
+  WorkflowRunRepository,
 } from "../core/repositories";
+import {
+  forkWorkflowRun,
+  resolveWorkflowApproval,
+} from "../core/workflow/WorkflowEngine";
 import { createDefaultToolRegistry, type ToolRegistry } from "../core/tools/ToolRegistry";
 import type {
   ApprovalDecision,
   ContextIndexEvent,
+  ForkAgentRunInput,
+  ForkWorkflowRunInput,
   RuntimeEvent,
 } from "../shared/types";
 
@@ -115,6 +123,29 @@ export const McpServerUpsertSchema = z
       });
     }
   });
+
+// ============ Phase 2 IPC 输入 Schema ============
+
+export const GetRunDetailInputSchema = NonEmptyIdSchema;
+
+export const ForkWorkflowRunInputSchema = z.object({
+  sourceRunId: NonEmptyIdSchema,
+  fromStepId: NonEmptyIdSchema,
+  overrideInput: z.unknown().optional(),
+  overrideNodeConfig: z.record(z.string(), z.unknown()).optional(),
+  modelProfileOverride: z.string().trim().min(1).max(256).nullable().optional(),
+  dryRunSideEffects: z.boolean().optional(),
+});
+
+export const ForkAgentRunInputSchema = z.object({
+  sourceRunId: NonEmptyIdSchema,
+  fromStepIndex: z.number().int().min(0),
+  overrideMessage: z.string().max(20_000).optional(),
+  modelProfileOverride: z.string().trim().min(1).max(256).nullable().optional(),
+  dryRunSideEffects: z.boolean().optional(),
+});
+
+export const UsageRangeDaysSchema = z.number().int().min(1).max(365).optional();
 
 // ============ 32ms 流式事件合帧器 ============
 
@@ -382,12 +413,15 @@ export interface RuntimeBridgeOptions {
   getArtifactRoot: () => string;
   sendToMainWindow: (channel: string, payload: unknown) => void;
   mcpManager?: McpClientManager;
+  /** 测试注入；默认使用全局 modelRouter 单例。 */
+  modelRouter?: ModelRouter;
   coalesceWindowMs?: number;
 }
 
 export interface RuntimeBridge {
   readonly contextEngine: ContextEngine;
   readonly toolRegistry: ToolRegistry;
+  readonly modelRouter: ModelRouter;
   readonly stateRoot: string;
   emitRuntimeEvent: (event: RuntimeEvent) => void;
   refreshEmbeddingProvider: () => void;
@@ -406,6 +440,7 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeBridg
     getArtifactRoot,
     sendToMainWindow,
     mcpManager = mcpClientManager,
+    modelRouter: router = defaultModelRouter,
     coalesceWindowMs = DEFAULT_COALESCE_WINDOW_MS,
   } = options;
 
@@ -444,12 +479,33 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeBridg
     sendToMainWindow("runtime:event", event);
   }, coalesceWindowMs);
 
-  // ============ 注册 11 个 Phase 1 IPC Handler ============
+  // ============ Phase 2：ModelRouter 惰性配置（Settings 变更无需重启即可生效） ============
+  router.configure({
+    getConfig,
+    resolveProfile: (profileId) =>
+      getConfig().models?.profiles?.find((profile) => profile.id === profileId) ?? null,
+    onBudgetPause: ({ approval, request }) => {
+      // 预算超限 pause_hitl：把统一 HITL 审批推送给渲染层（Approval Drawer）
+      if (!approval) return;
+      coalescer.push({
+        type: "approval_required",
+        runId: approval.runId,
+        runKind: approval.sourceType === "workflow_run" ? "workflow" : "agent",
+        folderId: request.folderId ?? null,
+        stepId: approval.stepId,
+        stepIndex: request.iteration ?? 0,
+        approval,
+        timestamp: Date.now(),
+      });
+    },
+  });
+
+  // ============ 注册 11 个 Phase 1 + 6 个 Phase 2 IPC Handler ============
 
   // 1. approval:listPending
   ipcMain.handle("approval:listPending", () => ApprovalRepository.listPending());
 
-  // 2. approval:resolve
+  // 2. approval:resolve —— 按 sourceType 统一分发（workflow_run → WorkflowEngine，其余 → AgentRunQueue）
   ipcMain.handle(
     "approval:resolve",
     async (_e, rawApprovalId: unknown, rawDecision: unknown) => {
@@ -462,6 +518,10 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeBridg
         abortRun: parsed.abortRun,
         forceOverrideEtag: parsed.forceOverrideEtag,
       };
+      const approval = ApprovalRepository.getById(approvalId);
+      if (approval?.sourceType === "workflow_run") {
+        return resolveWorkflowApproval(approvalId, decision);
+      }
       return agentRunQueue.resolveApproval(approvalId, decision);
     },
   );
@@ -578,9 +638,59 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeBridg
     };
   });
 
+  // ============ Phase 2：Fork / Run 详情 / Router 遥测（6 个 IPC Handler） ============
+
+  // 12. workflow:getRunDetail
+  ipcMain.handle("workflow:getRunDetail", (_e, rawRunId: unknown) => {
+    const runId = GetRunDetailInputSchema.parse(rawRunId);
+    return WorkflowRunRepository.getRunDetail(runId);
+  });
+
+  // 13. workflow:forkRun
+  ipcMain.handle("workflow:forkRun", async (_e, rawInput: unknown) => {
+    const parsed = ForkWorkflowRunInputSchema.parse(rawInput);
+    const input = parsed as ForkWorkflowRunInput;
+    return forkWorkflowRun(input);
+  });
+
+  // 14. agent:forkRun（错误收敛为 { ok: false, error }，成功后唤醒队列执行分叉 Run）
+  ipcMain.handle("agent:forkRun", (_e, rawInput: unknown) => {
+    try {
+      const parsed = ForkAgentRunInputSchema.parse(rawInput);
+      const input = parsed as ForkAgentRunInput;
+      const run = forkAgentRun(input);
+      agentRunQueue.notifyRuntimeChanged();
+      return { ok: true as const, run };
+    } catch (error) {
+      const message =
+        error instanceof z.ZodError
+          ? error.issues.map((issue) => issue.message).join("; ")
+          : error instanceof Error
+            ? error.message
+            : String(error);
+      return { ok: false as const, error: message };
+    }
+  });
+
+  // 15. router:getUsageSummary
+  ipcMain.handle("router:getUsageSummary", (_e, rawRangeDays?: unknown) => {
+    const rangeDays = UsageRangeDaysSchema.parse(rawRangeDays ?? undefined);
+    return router.getUsageSummary(rangeDays);
+  });
+
+  // 16. router:getHealth
+  ipcMain.handle("router:getHealth", () => router.getHealthSnapshot());
+
+  // 17. router:resetCircuitBreaker
+  ipcMain.handle("router:resetCircuitBreaker", (_e, rawProfileId: unknown) => {
+    const profileId = NonEmptyIdSchema.parse(rawProfileId);
+    return router.resetCircuitBreaker(profileId);
+  });
+
   return {
     contextEngine,
     toolRegistry,
+    modelRouter: router,
     stateRoot,
 
     emitRuntimeEvent(event: RuntimeEvent): void {

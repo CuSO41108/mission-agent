@@ -3,7 +3,7 @@
 import { WorkflowRepository, WorkflowRunRepository } from "../repositories/workflowRepository";
 import { getDb } from "../db/client";
 import type { UpsertWorkflowInput, WorkflowRule, WorkflowRun } from "../../shared/types";
-import { graphFromLegacy, validateLinearWorkflowGraph } from "../workflow/graph";
+import { graphFromLegacy, validateWorkflowGraph } from "../workflow/graph";
 
 export function getAllWorkflows(): WorkflowRule[] {
   return WorkflowRepository.list();
@@ -54,7 +54,8 @@ function validateInput(input: UpsertWorkflowInput): UpsertWorkflowInput {
     }
   }
   const graph = input.graph ?? graphFromLegacy(input);
-  const { orderedNodes } = validateLinearWorkflowGraph(graph);
+  // v1 线性图与 v2 DAG 图统一走 validateWorkflowGraph（v1 仍按严格线性规则校验）
+  const { orderedNodes } = validateWorkflowGraph(graph);
   for (const node of orderedNodes) {
     if (node.type === "agent") {
       const agent = node.config.agent;

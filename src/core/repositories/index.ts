@@ -45,5 +45,6 @@ export {
   type ContextChunkWithMaterial,
   type LexicalSearchHit,
 } from "./contextRepository";
+export { UsageLedgerRepository, getLocalMidnightMs } from "./usageLedgerRepository";
 export { toBool, toNumberOrNull, parseJson } from "./base";
 export type { DbRow } from "./base";

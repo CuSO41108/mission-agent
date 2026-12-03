@@ -92,6 +92,7 @@ import { analyzeWithCopilot, draftWithCopilot } from "../core/copilot/copilotSer
 import { AgentRunRepository } from "../core/repositories/agentRunRepository";
 import { WorkflowStepRunRepository } from "../core/repositories/workflowRepository";
 import { agentRunQueue } from "../core/agent";
+import { mcpClientManager } from "../core/mcp/McpClientManager";
 import { createIntegrationSecretVault } from "./integrationSecretVault";
 import { createRuntimeBridge, type RuntimeBridge } from "./runtimeBridge";
 import {
@@ -1036,6 +1037,7 @@ app.whenReady().then(() => {
     modelConcurrency: getConfig().agent.maxConcurrentRuns,
     modelCapacityKey: `${getConfig().deepseek.baseUrl}|${getConfig().deepseek.model}`,
     artifactRoot: getAgentArtifactRoot(),
+    modelRouter: runtimeBridge?.modelRouter,
     notify: ({ title, body, folderId }) => {
       sendToMainWindow("agent:event", {
         type: "agent_notification",
@@ -1059,6 +1061,8 @@ app.whenReady().then(() => {
         modelCapacityKey: `${getConfig().deepseek.baseUrl}|${getConfig().deepseek.model}`,
         requestTimeoutMs: DEEPSEEK_REQUEST_TIMEOUT_MS,
         artifactRoot: getAgentArtifactRoot(),
+        // Phase 2：Agent 流式回合经 ModelRouter（熔断/降级/预算闸门/用量账本）
+        modelRouter: runtimeBridge?.modelRouter,
         notify: ({ title, body, folderId }) => {
           sendToMainWindow("agent:event", {
             type: "agent_notification",
@@ -1096,9 +1100,35 @@ app.whenReady().then(() => {
       getConfig().storage.vaultDir
         ? path.join(getConfig().storage.vaultDir, "workflow-artifacts")
         : path.join(app.getPath("userData"), "workflow-artifacts"),
+    // Phase 2：Workflow Agent 节点经 ModelRouter 路由，回传真实 costUsd 写入 workflow_step_runs
+    modelRouter: runtimeBridge.modelRouter,
   });
   disposeWorkflowRuntime = registerWorkflowRuntime({
     ...workflowModelRuntime,
+    // Phase 2：DAG v2 mcp_tool 节点 → MCP Client Manager（异常收敛为 ok:false，不抛出）
+    callMcpTool: async ({ serverId, toolName, args }) => {
+      const startedAt = Date.now();
+      try {
+        const result = await mcpClientManager.callTool(serverId, toolName, args);
+        const latencyMs = Date.now() - startedAt;
+        if (!result.ok || result.isError) {
+          return { ok: false, error: result.text || `MCP 工具“${toolName}”返回错误`, latencyMs };
+        }
+        return {
+          ok: true,
+          output: result.structuredContent ?? { text: result.text, content: result.content },
+          latencyMs,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+          latencyMs: Date.now() - startedAt,
+        };
+      }
+    },
+    // Phase 2：工作流运行时事件统一走 32ms 合帧器推送给渲染层
+    emitRuntimeEvent: (event) => runtimeBridge?.emitRuntimeEvent(event),
     runAgent: async (folderId) => {
       const result = await runFolderOnce(getConfig, () => mainWindow, folderId, "workflow");
       return { ok: result.ok, summary: result.summary, error: result.error };

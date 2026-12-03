@@ -32,6 +32,8 @@ import {
   type ToolRegistry,
 } from "../tools/ToolRegistry";
 import { withModelCapacity } from "./modelCapacity";
+import { extractForkCheckpoint, type ForkCheckpointPayload } from "./agentFork";
+import type { ModelRouter, RoutedStreamResult } from "../models/modelRouter";
 
 export const DEFAULT_MAX_STEPS = 12;
 export const DEFAULT_MAX_TOOL_CALLS_PER_STEP = 6;
@@ -43,6 +45,9 @@ export type LlmStreamFn = (
   messages: ChatMessage[],
   options?: ChatOptions,
 ) => AsyncGenerator<StreamEvent, ChatResult, void>;
+
+/** AgentLoop 仅依赖 ModelRouter 的流式路由能力，便于测试注入。 */
+export type AgentModelRouter = Pick<ModelRouter, "routeChatStream">;
 
 export interface AgentLoopInput {
   runId: string;
@@ -70,6 +75,12 @@ export interface AgentLoopInput {
   emitRuntimeEvent?: (event: RuntimeEvent) => void;
   notify?: (payload: { title: string; body: string; folderId: string }) => void;
   streamLlm?: LlmStreamFn;
+  /** Phase 2：提供后所有 LLM 流式回合经 ModelRouter（熔断/降级/预算闸门/用量账本）路由。 */
+  modelRouter?: AgentModelRouter;
+  /** Router 首选模型配置 ID；Fork 的 modelProfileOverride 优先级更高。 */
+  modelProfileId?: string | null;
+  /** 强制 dry-run：跳过真实 T2/T3 副作用（Fork 的 dryRunSideEffects 同样生效）。 */
+  dryRunSideEffects?: boolean;
 }
 
 export interface AgentLoopOutcome {
@@ -189,6 +200,7 @@ function reconstructStateFromSteps(
   systemPrompt: string,
   userMessage: string,
   steps: AgentRunStepRecord[],
+  forkCheckpoint: ForkCheckpointPayload | null = null,
 ): {
   messages: ChatMessage[];
   usage: TokenUsage;
@@ -219,10 +231,21 @@ function reconstructStateFromSteps(
   }
 
   const sortedIndices = Array.from(byStepIndex.keys()).sort((a, b) => a - b);
+  const forkOverrideMessage = forkCheckpoint?.overrideMessage?.trim() || null;
+  let forkOverrideInjected = false;
   let pendingToolSteps: AgentRunStepRecord[] = [];
   let lastLlmStepIndex = -1;
 
   for (const stepIndex of sortedIndices) {
+    // Time-Travel Fork：在分叉点处注入用户覆盖指令，保持其在对话中的时间顺序
+    if (
+      forkOverrideMessage &&
+      !forkOverrideInjected &&
+      stepIndex >= (forkCheckpoint?.fromStepIndex ?? 0)
+    ) {
+      messages.push({ role: "user", content: forkOverrideMessage });
+      forkOverrideInjected = true;
+    }
     const group = (byStepIndex.get(stepIndex) ?? []).sort(
       (a, b) => a.subIndex - b.subIndex,
     );
@@ -293,6 +316,11 @@ function reconstructStateFromSteps(
     }
   }
 
+  if (forkOverrideMessage && !forkOverrideInjected) {
+    messages.push({ role: "user", content: forkOverrideMessage });
+    forkOverrideInjected = true;
+  }
+
   return {
     messages,
     usage,
@@ -338,6 +366,17 @@ export async function runAgentLoop(
   const toolDefByName = new Map(availableTools.map((t) => [t.name, t]));
 
   const existingSteps = AgentRunStepRepository.listByRun(input.runId);
+  // 预算审批通过后，ApprovalResolver 会把被预算闸门拦截的 llm_turn 置为 pending；
+  // 该回合从未产生输出，续跑时以全新 llm_turn 重试，故将其收敛为 failed 避免 Trace 悬挂。
+  for (const stale of existingSteps) {
+    if (stale.stepType === "llm_turn" && stale.status === "pending") {
+      AgentRunStepRepository.update(stale.id, {
+        status: "failed",
+        error: "预算审批已放行，本回合将以新步骤重试",
+        finishedAt: Date.now(),
+      });
+    }
+  }
   const existingApprovals = ApprovalRepository.listByRun(input.runId);
   const approvedByStepId = new Map<string, ApprovalRequestRecord>();
   for (const apr of existingApprovals) {
@@ -346,10 +385,20 @@ export async function runAgentLoop(
     }
   }
 
+  const forkCheckpoint = extractForkCheckpoint(existingSteps);
+  const dryRunSideEffects =
+    Boolean(input.dryRunSideEffects) || Boolean(forkCheckpoint?.dryRunSideEffects);
+  const routerProfileId =
+    forkCheckpoint?.modelProfileOverride ?? input.modelProfileId ?? null;
+  const budgetOverrideApproved = existingApprovals.some(
+    (apr) => apr.reasonCode === "BUDGET_EXCEEDED" && apr.status === "approved",
+  );
+
   const state = reconstructStateFromSteps(
     input.systemPrompt,
     input.userMessage,
     existingSteps,
+    forkCheckpoint,
   );
   const messages = state.messages;
   const totalUsage: TokenUsage = { ...state.usage };
@@ -699,6 +748,60 @@ export async function runAgentLoop(
       const toolCallId = step.toolCallId ?? step.id;
       const riskTier: "T2" | "T3" = step.riskTier === "T3" ? "T3" : "T2";
 
+      // Time-Travel Fork dry-run：干净跳过真实 T2/T3 副作用，不创建审批、不调用工具
+      if (dryRunSideEffects) {
+        const dryRunStartedAt = Date.now();
+        const dryRunOutput = JSON.stringify({
+          dryRun: true,
+          skipped: true,
+          toolName,
+          riskTier,
+          note: `[DryRun] 已跳过 ${riskTier} 副作用工具 ${toolName}`,
+        });
+        const skipped = AgentRunStepRepository.update(step.id, {
+          status: "skipped",
+          outputJson: dryRunOutput,
+          error: null,
+          startedAt: dryRunStartedAt,
+          finishedAt: dryRunStartedAt,
+          latencyMs: 0,
+        });
+        emit({
+          type: "tool_call_finished",
+          runId: input.runId,
+          runKind: "agent",
+          folderId: input.folderId,
+          stepId: step.id,
+          stepIndex: step.stepIndex,
+          toolCallId,
+          toolName,
+          status: "skipped",
+          latencyMs: 0,
+          outputPreview: dryRunOutput.slice(0, 300),
+          error: null,
+          timestamp: dryRunStartedAt,
+        });
+        emit({
+          type: "step_finished",
+          runId: input.runId,
+          runKind: "agent",
+          folderId: input.folderId,
+          stepId: step.id,
+          stepIndex: step.stepIndex,
+          stepType: "tool_call",
+          status: skipped?.status ?? "skipped",
+          latencyMs: 0,
+          timestamp: dryRunStartedAt,
+        });
+        messages.push({
+          role: "tool",
+          tool_call_id: toolCallId,
+          name: toolName,
+          content: dryRunOutput,
+        });
+        continue;
+      }
+
       // 若该步骤参数本身未通过 AJV 校验，直接作为错误反馈给 LLM 自修复，无需打扰用户审批
       const parsedArgs = safeParseJsonObject(step.argsJson);
       if (parsedArgs.ok === false) {
@@ -916,69 +1019,161 @@ export async function runAgentLoop(
     });
 
     let llmResult: ChatResult;
+    let routedMeta: { profileId: string; costUsd: number } | null = null;
     try {
-      llmResult = await withModelCapacity(
-        input.modelCapacityKey ?? `${input.config.baseUrl}|${input.config.model}`,
-        input.modelConcurrency ?? 1,
-        async () => {
-          const gen = streamFn(input.config, messages, {
-            signal: input.signal,
-            timeoutMs: input.requestTimeoutMs,
-            ttftTimeoutMs: input.ttftTimeoutMs ?? input.requestTimeoutMs,
-            idleChunkTimeoutMs: input.idleChunkTimeoutMs,
-            maxTokens: input.maxTokens ?? 2048,
-            ...(availableTools.length > 0
-              ? { tools: availableTools, toolChoice: "auto" as const }
-              : {}),
-          });
-
-          let firstTokenRecorded = false;
-          while (true) {
-            const next = await gen.next();
-            if (next.done) {
-              return next.value as ChatResult;
-            }
-            const ev = next.value as StreamEvent;
-            if (ev.type === "token_delta") {
-              const ttft = !firstTokenRecorded
-                ? Date.now() - llmStartedAt
-                : undefined;
-              firstTokenRecorded = true;
-              emit({
-                type: "token_delta",
-                runId: input.runId,
-                runKind: "agent",
-                folderId: input.folderId,
-                stepId: llmStep.id,
-                stepIndex,
-                delta: ev.delta,
-                ...(ttft !== undefined ? { ttftMs: ttft } : {}),
-                timestamp: Date.now(),
-              });
-            } else if (ev.type === "reasoning_delta") {
-              const ttft = !firstTokenRecorded
-                ? Date.now() - llmStartedAt
-                : undefined;
-              firstTokenRecorded = true;
-              emit({
-                type: "reasoning_delta",
-                runId: input.runId,
-                runKind: "agent",
-                folderId: input.folderId,
-                stepId: llmStep.id,
-                stepIndex,
-                delta: ev.delta,
-                ...(ttft !== undefined ? { ttftMs: ttft } : {}),
-                timestamp: Date.now(),
-              });
-            }
+      const consumeStream = async (
+        gen: AsyncGenerator<StreamEvent, ChatResult, void>,
+      ): Promise<ChatResult> => {
+        let firstTokenRecorded = false;
+        while (true) {
+          const next = await gen.next();
+          if (next.done) {
+            return next.value as ChatResult;
           }
-        },
-        input.signal,
-      );
+          const ev = next.value as StreamEvent;
+          if (ev.type === "token_delta") {
+            const ttft = !firstTokenRecorded
+              ? Date.now() - llmStartedAt
+              : undefined;
+            firstTokenRecorded = true;
+            emit({
+              type: "token_delta",
+              runId: input.runId,
+              runKind: "agent",
+              folderId: input.folderId,
+              stepId: llmStep.id,
+              stepIndex,
+              delta: ev.delta,
+              ...(ttft !== undefined ? { ttftMs: ttft } : {}),
+              timestamp: Date.now(),
+            });
+          } else if (ev.type === "reasoning_delta") {
+            const ttft = !firstTokenRecorded
+              ? Date.now() - llmStartedAt
+              : undefined;
+            firstTokenRecorded = true;
+            emit({
+              type: "reasoning_delta",
+              runId: input.runId,
+              runKind: "agent",
+              folderId: input.folderId,
+              stepId: llmStep.id,
+              stepIndex,
+              delta: ev.delta,
+              ...(ttft !== undefined ? { ttftMs: ttft } : {}),
+              timestamp: Date.now(),
+            });
+          }
+        }
+      };
+
+      const chatOptions: ChatOptions = {
+        signal: input.signal,
+        timeoutMs: input.requestTimeoutMs,
+        ttftTimeoutMs: input.ttftTimeoutMs ?? input.requestTimeoutMs,
+        idleChunkTimeoutMs: input.idleChunkTimeoutMs,
+        maxTokens: input.maxTokens ?? 2048,
+        ...(availableTools.length > 0
+          ? { tools: availableTools, toolChoice: "auto" as const }
+          : {}),
+      };
+
+      if (input.modelRouter) {
+        // Phase 2：经 ModelRouter 路由（预算闸门 → 熔断器 → 限速 → 调用 + 账本 + 首 token 前自动降级）
+        llmResult = await consumeStream(
+          input.modelRouter.routeChatStream(
+            {
+              profileId: routerProfileId,
+              runId: input.runId,
+              runKind: "agent",
+              stepId: llmStep.id,
+              folderId: input.folderId,
+              iteration: stepIndex,
+              bypassBudgetGate: budgetOverrideApproved,
+            },
+            messages,
+            chatOptions,
+            input.streamLlm
+              ? (profile, msgs, opts) =>
+                  streamFn(profile as unknown as DeepSeekConfig, msgs, opts)
+              : undefined,
+          ),
+        );
+        const routed = llmResult as Partial<RoutedStreamResult>;
+        if (typeof routed.profileId === "string") {
+          routedMeta = { profileId: routed.profileId, costUsd: routed.costUsd ?? 0 };
+        }
+      } else {
+        llmResult = await withModelCapacity(
+          input.modelCapacityKey ?? `${input.config.baseUrl}|${input.config.model}`,
+          input.modelConcurrency ?? 1,
+          async () => consumeStream(streamFn(input.config, messages, chatOptions)),
+          input.signal,
+        );
+      }
     } catch (caught) {
       const finishedAt = Date.now();
       const errMsg = caught instanceof Error ? caught.message : String(caught);
+
+      // 预算闸门：pause_hitl 原子暂停并等待人工审批；abort 直接以 BUDGET_EXCEEDED 失败
+      if ((caught as { code?: string } | null)?.code === "BUDGET_EXCEEDED") {
+        const budgetErr = caught as { approvalId?: string | null };
+        AgentRunStepRepository.update(llmStep.id, {
+          status: "failed",
+          error: errMsg,
+          latencyMs: finishedAt - llmStartedAt,
+          finishedAt,
+        });
+        emit({
+          type: "step_finished",
+          runId: input.runId,
+          runKind: "agent",
+          folderId: input.folderId,
+          stepId: llmStep.id,
+          stepIndex,
+          stepType: "llm_turn",
+          status: "failed",
+          latencyMs: finishedAt - llmStartedAt,
+          error: errMsg,
+          timestamp: finishedAt,
+        });
+        const budgetApproval = budgetErr.approvalId
+          ? ApprovalRepository.getById(budgetErr.approvalId)
+          : null;
+        if (budgetApproval) {
+          AgentRunRepository.pauseForApproval(input.runId, stepIndex, errMsg);
+          emit({
+            type: "run_status_changed",
+            runId: input.runId,
+            runKind: "agent",
+            folderId: input.folderId,
+            status: "waiting_approval",
+            summary: errMsg,
+            timestamp: Date.now(),
+          });
+          return {
+            status: "waiting_approval",
+            content: "",
+            model: lastModel,
+            usage: totalUsage,
+            estimatedCostUsd,
+            stepsExecuted,
+            artifactPaths: state.artifactPaths,
+            approval: budgetApproval,
+          };
+        }
+        return {
+          status: "failed",
+          content: "",
+          model: lastModel,
+          usage: totalUsage,
+          estimatedCostUsd,
+          stepsExecuted,
+          artifactPaths: state.artifactPaths,
+          error: errMsg,
+          errorCode: "BUDGET_EXCEEDED",
+        };
+      }
       const cancelled =
         Boolean(input.signal?.aborted) || errMsg.includes("请求已取消");
       const timedOut = errMsg.includes("请求超时");
@@ -1024,11 +1219,10 @@ export async function runAgentLoop(
     lastModel = llmResult.model || input.config.model;
     const turnPromptTokens = llmResult.usage?.promptTokens ?? 0;
     const turnCompletionTokens = llmResult.usage?.completionTokens ?? 0;
-    const turnCostUsd = estimateCostUsd(
-      lastModel,
-      turnPromptTokens,
-      turnCompletionTokens,
-    );
+    const turnCostUsd =
+      routedMeta && routedMeta.costUsd > 0
+        ? routedMeta.costUsd
+        : estimateCostUsd(lastModel, turnPromptTokens, turnCompletionTokens);
 
     totalUsage.promptTokens += turnPromptTokens;
     totalUsage.completionTokens += turnCompletionTokens;
@@ -1049,6 +1243,7 @@ export async function runAgentLoop(
     AgentRunStepRepository.update(llmStep.id, {
       status: "succeeded",
       model: lastModel,
+      ...(routedMeta ? { modelProfileId: routedMeta.profileId } : {}),
       outputJson: JSON.stringify(persistedTurn),
       ttftMs: llmResult.ttftMs ?? null,
       latencyMs: llmResult.latencyMs ?? llmFinishedAt - llmStartedAt,

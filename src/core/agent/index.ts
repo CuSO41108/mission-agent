@@ -20,6 +20,12 @@ export {
   agentRunQueue,
   type AgentRunRuntime,
 } from "./AgentRunQueue";
+export {
+  forkAgentRun,
+  extractForkCheckpoint,
+  type ForkCheckpointPayload,
+  type ForkAgentEnqueueFn,
+} from "./agentFork";
 export type {
   AgentRunRecord,
   AgentRunSource,

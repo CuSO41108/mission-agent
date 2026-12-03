@@ -76,6 +76,8 @@ export interface RouteRequest {
   estimatedInputTokens?: number;
   retryAfterHint?: number;
   iteration?: number;
+  /** 用户已通过 HITL 审批放行预算超限时置 true，跳过预算闸门（仍受熔断器与限速约束）。 */
+  bypassBudgetGate?: boolean;
 }
 
 export interface RoutedChatResult {
@@ -625,6 +627,9 @@ export class ModelRouter {
     estimatedTokens: number,
     nowMs: number,
   ): Promise<{ candidates: ModelProfile[]; downgradedFromProfileId: string | null }> {
+    if (request.bypassBudgetGate) {
+      return { candidates, downgradedFromProfileId: null };
+    }
     const policy = normalizeBudgetPolicy(appConfig.budget, DEFAULT_BUDGET_POLICY);
     const ledger = this.getLedger();
     const todayStartMs = getLocalMidnightMs(nowMs);

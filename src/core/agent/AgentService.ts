@@ -16,7 +16,7 @@ import { getFolderDetail } from "../services/folderService";
 import { listMissingMaterials } from "../services/materialAvailability";
 import { emitWorkflowEvent } from "../workflow/events";
 import type { ToolRegistry } from "../tools/ToolRegistry";
-import { runAgentLoop, type LlmStreamFn } from "./AgentLoop";
+import { runAgentLoop, type AgentModelRouter, type LlmStreamFn } from "./AgentLoop";
 import {
   commitStagedArtifact,
   discardStagedArtifact,
@@ -71,6 +71,10 @@ export interface AgentRunOptions {
   maxTokenBudget?: number;
   maxWallTimeMs?: number;
   streamLlm?: LlmStreamFn;
+  /** Phase 2：提供后 AgentLoop 的 LLM 流式回合经 ModelRouter 路由（熔断/降级/预算/账本）。 */
+  modelRouter?: AgentModelRouter;
+  modelProfileId?: string | null;
+  dryRunSideEffects?: boolean;
 }
 
 function flattenTodos(todos: Todo[]): Todo[] {
@@ -399,6 +403,9 @@ export async function runAgentOnce(
         emitRuntimeEvent: options.emitRuntimeEvent,
         notify: options.notify,
         streamLlm: options.streamLlm,
+        modelRouter: options.modelRouter,
+        modelProfileId: options.modelProfileId,
+        dryRunSideEffects: options.dryRunSideEffects,
       });
 
       if (outcome.status === "waiting_approval") {

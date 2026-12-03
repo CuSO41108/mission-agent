@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { chat, type ChatContentPart, type ModelProfile } from "../config";
 import { withModelCapacity } from "../agent/modelCapacity";
+import type { ModelRouter } from "../models/modelRouter";
 import { getFolderDetail } from "../services/folderService";
 import { addMaterial } from "../services/mutationService";
 import type { Material, WorkflowDataEnvelope, WorkflowGraphNode } from "../../shared/types";
@@ -15,6 +16,8 @@ export interface WorkflowModelRuntimeOptions {
   modelConcurrency: number | (() => number);
   stateRoot: string;
   artifactRoot: string | (() => string);
+  /** Phase 2：提供后 Agent 节点经 ModelRouter 路由并回传真实 costUsd / latencyMs。 */
+  modelRouter?: Pick<ModelRouter, "routeChat">;
 }
 
 interface AgentNodeRequest {
@@ -104,6 +107,7 @@ function parseJsonContent(content: string): unknown {
 }
 
 function retryableModelError(error: unknown): boolean {
+  if ((error as { code?: string } | null)?.code === "BUDGET_EXCEEDED") return false;
   const message = error instanceof Error ? error.message : String(error);
   if (/\b(400|401|403|404)\b/.test(message)) return false;
   return /超时|timeout|timed out|\b429\b|\b5\d\d\b|fetch|network|ECONN/i.test(message);
@@ -186,31 +190,64 @@ export function createWorkflowModelRuntime(options: WorkflowModelRuntimeOptions)
         { type: "text", text: `节点输入 JSON：\n${JSON.stringify(inputData)}\n\n任务：${agent.prompt}${schemaInstruction}` },
         ...imageParts(images),
       ];
-      const { value: result, attempts } = await callModelWithRetry(agent.retryCount ?? 1, () => withModelCapacity(
+      const startedAtMs = Date.now();
+      let routedCostUsd: number | undefined;
+      let routedProfileId = profile.id;
+      const { value: result, attempts } = await callModelWithRetry(agent.retryCount ?? 1, async () => {
+        const messages = [
+          { role: "system" as const, content: agent.role },
+          { role: "user" as const, content },
+        ];
+        const chatOptions = {
+          maxTokens: agent.maxOutputTokens,
+          timeoutMs: agent.timeoutMs,
+          temperature: agent.temperature,
+        };
+        // Phase 2：配置了 ModelRouter 时经路由（预算闸门/熔断/降级/限速/用量账本），并回传真实 costUsd
+        if (options.modelRouter) {
+          const routed = await options.modelRouter.routeChat(
+            {
+              profileId: profile.id,
+              runId: request.runId,
+              runKind: "workflow",
+              stepId: request.stepId,
+              folderId: request.folderId,
+              requiredCapabilities: images.length > 0 ? ["image"] : undefined,
+            },
+            messages,
+            chatOptions,
+          );
+          routedCostUsd = routed.costUsd;
+          routedProfileId = routed.profileId;
+          return routed.result;
+        }
+        return withModelCapacity(
           `workflow-model:${profile.id}`,
           resolveConcurrency(),
-          () => chat(profile, [
-            { role: "system", content: agent.role },
-            { role: "user", content },
-          ], {
-            maxTokens: agent.maxOutputTokens,
-            timeoutMs: agent.timeoutMs,
-            temperature: agent.temperature,
-          }),
-        ));
+          () => chat(profile, messages, chatOptions),
+        );
+      });
+      const latencyMs = Math.max(0, Date.now() - startedAtMs);
       const data = agent.outputFormat === "json" ? parseJsonContent(result.content) : result.content;
       const output = externalizeLargeOutput({
         version: 1,
         data,
         meta: {
-          modelProfileId: profile.id,
+          modelProfileId: routedProfileId,
           model: result.model,
           usage: result.usage,
           attempts,
           sourceStepId: request.stepId,
         },
       }, options.stateRoot, request.runId, request.stepId);
-      return { ok: true, output, outputRef: output.artifacts?.at(-1)?.ref ?? null, summary: `${request.node.label} 执行完成` };
+      return {
+        ok: true,
+        output,
+        outputRef: output.artifacts?.at(-1)?.ref ?? null,
+        summary: `${request.node.label} 执行完成`,
+        ...(routedCostUsd !== undefined ? { costUsd: routedCostUsd } : {}),
+        latencyMs: result.latencyMs ?? latencyMs,
+      };
     },
 
     saveArtifact: async (request: AgentNodeRequest) => {

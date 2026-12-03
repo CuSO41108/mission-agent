@@ -191,8 +191,8 @@ export function buildSafeLexicalQueries(rawQuery: string): ParsedQueryTerms {
     return { trigramExpr: null, uniExpr: null, shortCjkTerms: [], fallbackLikeTerms: [] };
   }
 
-  const cjkRuns = cleaned.match(CJK_RUN_RE) ?? [];
-  const latinTokens = cleaned.match(LATIN_TOKEN_RE) ?? [];
+  const cjkRuns: string[] = cleaned.match(CJK_RUN_RE) ?? [];
+  const latinTokens: string[] = cleaned.match(LATIN_TOKEN_RE) ?? [];
 
   const shortCjkTerms = dedupeStrings(
     cjkRuns.filter((run) => run.length >= 1 && run.length <= 2),
