@@ -8,9 +8,19 @@ import {
   ALL_SCHEMA_SQL,
   BASE_SCHEMA_SQL,
   CREATE_AGENT_RUNS_V9_INDEXES,
+  CREATE_WORKFLOW_CHECKPOINTS_TABLE,
+  CREATE_WORKFLOW_RUNS_TABLE,
+  CREATE_WORKFLOW_STEP_RUNS_TABLE,
+  CREATE_WORKFLOWS_TABLE,
   SCHEMA_VERSION,
+  V10_NEW_SCHEMA_SQL,
   V9_NEW_SCHEMA_SQL,
 } from "./schema";
+
+function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
+  const columns = db.prepare(`PRAGMA table_info(${table});`).all() as Array<{ name: string }>;
+  return columns.some((item) => item.name === column);
+}
 
 function ensureColumn(
   db: DatabaseSync,
@@ -18,8 +28,7 @@ function ensureColumn(
   column: string,
   definition: string,
 ): void {
-  const columns = db.prepare(`PRAGMA table_info(${table});`).all() as Array<{ name: string }>;
-  if (!columns.some((item) => item.name === column)) {
+  if (!hasColumn(db, table, column)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
   }
 }
@@ -229,7 +238,7 @@ function applyV9Migration(db: DatabaseSync): void {
 
     db.prepare(
       "INSERT OR REPLACE INTO schema_version (version, applied_at) VALUES (?, ?);",
-    ).run(SCHEMA_VERSION, Date.now());
+    ).run(9, Date.now());
 
     db.exec("COMMIT;");
     inTx = false;
@@ -244,6 +253,44 @@ function applyV9Migration(db: DatabaseSync): void {
     throw err;
   } finally {
     db.exec("PRAGMA foreign_keys = ON;");
+  }
+}
+
+/**
+ * Schema v10 升级（适用于已有 v9 数据库或刚从 v1..v8 升至 v9 的数据库）：
+ * 1. 创建 llm_usage_ledger 表与查询索引
+ * 2. 幂等扩展 workflow_checkpoints / workflow_runs / workflow_step_runs 的 Phase 2 DAG 与 Fork 字段
+ * 3. 写入 schema_version = 10
+ */
+function applyV10Migration(db: DatabaseSync): void {
+  db.exec("BEGIN IMMEDIATE;");
+  try {
+    // 兼容极简旧库（如仅建了部分表的测试库），确保工作流表存在后再做列级幂等扩展
+    db.exec(CREATE_WORKFLOWS_TABLE);
+    db.exec(CREATE_WORKFLOW_RUNS_TABLE);
+    db.exec(CREATE_WORKFLOW_STEP_RUNS_TABLE);
+    db.exec(CREATE_WORKFLOW_CHECKPOINTS_TABLE);
+
+    for (const sql of V10_NEW_SCHEMA_SQL) {
+      db.exec(sql);
+    }
+
+    ensureColumn(db, "workflow_checkpoints", "state_json", "TEXT");
+    ensureColumn(db, "workflow_checkpoints", "lease_epoch", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(db, "workflow_runs", "fork_from_step_id", "TEXT");
+    ensureColumn(db, "workflow_step_runs", "node_config_hash", "TEXT");
+    ensureColumn(db, "workflow_step_runs", "reused_from_run_id", "TEXT");
+    ensureColumn(db, "workflow_step_runs", "latency_ms", "INTEGER");
+    ensureColumn(db, "workflow_step_runs", "cost_usd", "REAL NOT NULL DEFAULT 0");
+
+    db.prepare(
+      "INSERT OR REPLACE INTO schema_version (version, applied_at) VALUES (?, ?);",
+    ).run(SCHEMA_VERSION, Date.now());
+
+    db.exec("COMMIT;");
+  } catch (err) {
+    db.exec("ROLLBACK;");
+    throw err;
   }
 }
 
@@ -272,7 +319,7 @@ export function migrateDatabase(): void {
 
   try {
     if (currentVersion === 0) {
-      // 全新数据库：直接按最新 v9 建库
+      // 全新数据库：直接按最新 v10 建库
       db.exec("BEGIN IMMEDIATE;");
       try {
         for (const sql of ALL_SCHEMA_SQL) {
@@ -295,6 +342,10 @@ export function migrateDatabase(): void {
 
     if (currentVersion < 9) {
       applyV9Migration(db);
+    }
+
+    if (currentVersion < 10) {
+      applyV10Migration(db);
     }
   } catch (err) {
     throw new Error(

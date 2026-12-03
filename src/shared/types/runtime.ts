@@ -1,7 +1,7 @@
-// Phase 1 Frozen Runtime, HITL, MCP & Hybrid Context Contracts
+// Phase 1 & Phase 2 Frozen Runtime, HITL, MCP, Hybrid Context, Fork & ModelRouter Contracts
 // Consumed by src/core/, src/main/, src/preload/, src/renderer/, and tests/
 
-import type { WorkflowRun, WorkflowStepStatus } from "./index";
+import type { WorkflowCheckpoint, WorkflowRun, WorkflowStepRun, WorkflowStepStatus } from "./index";
 
 // ============ Streaming LLM & Tools ============
 
@@ -493,3 +493,133 @@ export type RuntimeEvent =
       outputRef?: string | null;
       error?: string | null;
     });
+
+// ============ Phase 2: Workflow Step Records, Run Detail & Time-Travel Fork ============
+
+export interface WorkflowStepRunRecord extends WorkflowStepRun {
+  nodeConfigHash: string | null;
+  reusedFromRunId: string | null;
+  latencyMs: number | null;
+  costUsd: number;
+}
+
+export interface WorkflowRunDetail {
+  run: WorkflowRun;
+  steps: WorkflowStepRunRecord[];
+  checkpointStatus: WorkflowCheckpoint["status"] | null;
+}
+
+export interface ForkWorkflowRunInput {
+  sourceRunId: string;
+  fromStepId: string;
+  overrideInput?: unknown;
+  overrideNodeConfig?: Record<string, unknown>;
+  modelProfileOverride?: string | null;
+  dryRunSideEffects?: boolean;
+}
+
+export interface ForkAgentRunInput {
+  sourceRunId: string;
+  fromStepIndex: number;
+  overrideMessage?: string;
+  modelProfileOverride?: string | null;
+  dryRunSideEffects?: boolean;
+}
+
+// ============ Phase 2: ModelRouter, Budget Policy, Usage Ledger & Circuit Breaker ============
+
+export type ModelTier = "fast" | "balanced" | "reasoning";
+
+export interface ModelPricing {
+  inputPer1MUsd: number;
+  outputPer1MUsd: number;
+  cachedInputPer1MUsd?: number;
+}
+
+export interface ModelRateLimits {
+  maxConcurrency?: number;
+  rpm?: number;
+  tpm?: number;
+}
+
+export type BudgetExceedAction = "downgrade_fast" | "pause_hitl" | "abort";
+
+export interface BudgetPolicy {
+  dailyUsdCap: number;
+  perRunUsdCap: number;
+  perRunTokenCap: number;
+  onExceed: BudgetExceedAction;
+}
+
+export type UsageRunKind = "agent" | "workflow" | "copilot" | "eval" | "embedding";
+
+export type UsageLedgerStatus = "ok" | "error" | "timeout" | "budget_blocked" | "circuit_open";
+
+export interface LlmUsageLedgerRecord {
+  id: string;
+  runId: string | null;
+  runKind: UsageRunKind;
+  stepId: string | null;
+  folderId: string | null;
+  modelProfileId: string;
+  modelResolved: string;
+  fallbackFromProfileId: string | null;
+  ttftMs: number | null;
+  latencyMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  costUsd: number;
+  status: UsageLedgerStatus;
+  errorCode: string | null;
+  createdAt: number;
+}
+
+export interface UsageProfileBreakdown {
+  modelProfileId: string;
+  modelResolved: string;
+  calls: number;
+  errorCount: number;
+  fallbackCount: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  avgTtftMs: number | null;
+  p95LatencyMs: number | null;
+}
+
+export interface UsageSummary {
+  todaySpendUsd: number;
+  sevenDaySpendUsd: number;
+  totalTokens: number;
+  avgTtftMs: number | null;
+  p95LatencyMs: number | null;
+  totalCalls: number;
+  fallbackCount: number;
+  errorCount: number;
+  perProfile: UsageProfileBreakdown[];
+  dailyUsdCap: number;
+}
+
+export type CircuitBreakerState = "closed" | "open" | "half_open";
+
+export interface ModelProfileHealth {
+  profileId: string;
+  name: string;
+  tier: ModelTier;
+  state: CircuitBreakerState;
+  consecutiveFailures: number;
+  cooldownUntil: number | null;
+  lastError: string | null;
+  callsToday: number;
+  costTodayUsd: number;
+}
+
+export interface RouterHealthSnapshot {
+  profiles: ModelProfileHealth[];
+  dailySpendUsd: number;
+  dailyUsdCap: number;
+  updatedAt: number;
+}

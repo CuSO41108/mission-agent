@@ -25,7 +25,7 @@
     "build": "npm run typecheck && electron-vite build",
     "test": "npm run test:unit && npm run test:integration",
     "test:unit": "esbuild tests/agentContext.test.ts tests/copilotService.test.ts tests/modelCapacity.test.ts tests/modelConnection.test.ts tests/runtimeBridge.test.ts --bundle --platform=node --format=esm --packages=external --outdir=out/test && node --test tests/schedulerPolicy.test.ts out/test/agentContext.test.js out/test/copilotService.test.js out/test/modelCapacity.test.js out/test/modelConnection.test.js out/test/runtimeBridge.test.js",
-    "test:integration": "esbuild tests/localCrud.integration.test.ts tests/schemaV9.migration.test.ts tests/hybridContext.test.ts tests/agentLoop.test.ts --bundle --platform=node --format=esm --packages=external --outdir=out/test && node --test out/test/localCrud.integration.test.js out/test/schemaV9.migration.test.js out/test/hybridContext.test.js out/test/agentLoop.test.js",
+    "test:integration": "esbuild tests/localCrud.integration.test.ts tests/schemaV9.migration.test.ts tests/schemaV10.migration.test.ts tests/hybridContext.test.ts tests/agentLoop.test.ts --bundle --platform=node --format=esm --packages=external --outdir=out/test && node --test out/test/localCrud.integration.test.js out/test/schemaV9.migration.test.js out/test/schemaV10.migration.test.js out/test/hybridContext.test.js out/test/agentLoop.test.js",
     "typecheck": "tsc --noEmit",
     "preview": "electron-vite preview",
     "lint": "eslint .",

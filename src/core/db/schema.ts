@@ -7,7 +7,7 @@
  * 每次启动时 migrate 会比对 SCHEMA_VERSION 常量
  * 若低于当前版本，则执行增量迁移或重建语句
  */
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 export const CREATE_SCHEMA_VERSION_TABLE = `
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -180,6 +180,7 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
   finished_at INTEGER NOT NULL,
   plan_version INTEGER NOT NULL DEFAULT 1,
   resumed_from_run_id TEXT,
+  fork_from_step_id TEXT,
   FOREIGN KEY(workflow_id) REFERENCES workflows(id) ON DELETE CASCADE,
   FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE SET NULL
 );
@@ -200,6 +201,10 @@ CREATE TABLE IF NOT EXISTS workflow_step_runs (
   attempts INTEGER NOT NULL DEFAULT 0,
   started_at INTEGER,
   finished_at INTEGER,
+  node_config_hash TEXT,
+  reused_from_run_id TEXT,
+  latency_ms INTEGER,
+  cost_usd REAL NOT NULL DEFAULT 0,
   PRIMARY KEY(run_id, step_id),
   FOREIGN KEY(run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
 );
@@ -219,6 +224,8 @@ CREATE TABLE IF NOT EXISTS workflow_checkpoints (
   lease_owner TEXT,
   lease_expires_at INTEGER,
   updated_at INTEGER NOT NULL,
+  state_json TEXT,
+  lease_epoch INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY(run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE,
   FOREIGN KEY(workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
 );
@@ -517,6 +524,34 @@ export const BASE_SCHEMA_SQL: string[] = [
   CREATE_SYNC_LOG_TABLE,
 ];
 
+/**
+ * LLM 调用用量与费用账本表（Schema v10）
+ * 对应类型：LlmUsageLedgerRecord
+ */
+export const CREATE_LLM_USAGE_LEDGER_TABLE = `
+CREATE TABLE IF NOT EXISTS llm_usage_ledger (
+  id TEXT PRIMARY KEY,
+  run_id TEXT,
+  run_kind TEXT NOT NULL CHECK(run_kind IN ('agent','workflow','copilot','eval','embedding')),
+  step_id TEXT,
+  folder_id TEXT,
+  model_profile_id TEXT NOT NULL,
+  model_resolved TEXT NOT NULL,
+  fallback_from_profile_id TEXT,
+  ttft_ms INTEGER,
+  latency_ms INTEGER NOT NULL DEFAULT 0,
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL CHECK(status IN ('ok','error','timeout','budget_blocked','circuit_open')),
+  error_code TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_ledger_day ON llm_usage_ledger(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_ledger_run ON llm_usage_ledger(run_id, created_at);
+`;
+
 /** Schema v9 新增的独立表、虚表与触发器 */
 export const V9_NEW_SCHEMA_SQL: string[] = [
   CREATE_AGENT_RUN_STEPS_TABLE,
@@ -528,6 +563,11 @@ export const V9_NEW_SCHEMA_SQL: string[] = [
   CREATE_CHUNK_EMBEDDINGS_TABLE,
 ];
 
+/** Schema v10 新增的独立表与索引 */
+export const V10_NEW_SCHEMA_SQL: string[] = [
+  CREATE_LLM_USAGE_LEDGER_TABLE,
+];
+
 /**
  * 所有建表语句的有序列表（用于全新数据库一次性建库）
  */
@@ -535,4 +575,5 @@ export const ALL_SCHEMA_SQL: string[] = [
   ...BASE_SCHEMA_SQL,
   CREATE_AGENT_RUNS_V9_INDEXES,
   ...V9_NEW_SCHEMA_SQL,
+  ...V10_NEW_SCHEMA_SQL,
 ];

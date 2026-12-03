@@ -23,6 +23,10 @@ export default defineConfig(({ command, mode }) => {
           input: {
             index: "src/preload/index.ts",
           },
+          output: {
+            format: "cjs",
+            entryFileNames: "[name].cjs",
+          },
         },
       },
     },

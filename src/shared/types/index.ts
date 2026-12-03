@@ -1,5 +1,7 @@
 // 任务指挥中心 · 共享领域类型定义（核心层、主进程、Preload 与渲染层共用）
 
+import type { RiskTier } from "./runtime";
+
 export type Priority = "critical" | "high" | "medium" | "low";
 export type FolderStatus = "active" | "paused" | "done" | "archived";
 export type Assignee = "human" | "agent";
@@ -206,7 +208,41 @@ export type WorkflowActionType =
   | "write_timeline"
   | "notify"
   | "send_feishu_message"
-  | "save_artifact";
+  | "save_artifact"
+  | "router"
+  | "join"
+  | "approval_gate"
+  | "mcp_tool";
+
+export interface WorkflowRouterRule {
+  port: string;
+  field: string;
+  op: "eq" | "neq" | "contains" | "gt" | "lt" | "exists";
+  value?: string;
+}
+
+export interface WorkflowRouterNodeConfig {
+  mode: "expression";
+  rules: WorkflowRouterRule[];
+  defaultPort: string;
+}
+
+export interface WorkflowJoinNodeConfig {
+  mode: "all" | "any";
+  onBranchError: "fail_fast" | "collect_partial";
+}
+
+export interface WorkflowApprovalGateNodeConfig {
+  title: string;
+  riskTier?: RiskTier;
+  previewTemplate?: string;
+}
+
+export interface WorkflowMcpToolNodeConfig {
+  serverId: string;
+  toolName: string;
+  argsTemplate?: Record<string, unknown>;
+}
 
 export interface WorkflowTrigger {
   type: WorkflowTriggerType;
@@ -238,10 +274,14 @@ export interface WorkflowAction {
     integrationId?: string | null;
     integrationTargetId?: string | null;
     messageTemplate?: string;
+    router?: WorkflowRouterNodeConfig;
+    join?: WorkflowJoinNodeConfig;
+    approvalGate?: WorkflowApprovalGateNodeConfig;
+    mcpTool?: WorkflowMcpToolNodeConfig;
   };
 }
 
-/** 工作流节点只通过数据边传递统一 JSON 信封。第一版限制为单链路 DAG。 */
+/** 工作流节点通过数据边传递统一 JSON 信封。支持 Graph Schema v1 单链路与 v2 DAG。 */
 export interface WorkflowDataEnvelope {
   version: 1;
   data: unknown;
@@ -263,7 +303,11 @@ export type WorkflowGraphNodeType =
   | "write_timeline"
   | "notify"
   | "send_feishu_message"
-  | "save_artifact";
+  | "save_artifact"
+  | "router"
+  | "join"
+  | "approval_gate"
+  | "mcp_tool";
 
 export interface WorkflowAgentNodeConfig {
   modelProfileId: string | null;
@@ -288,17 +332,19 @@ export interface WorkflowGraphNode {
   config: WorkflowAction["config"];
 }
 
-/** 单一数据边：既表达流转顺序，也把 source.output 传给 target.input。 */
+/** 数据边：表达流转顺序，并将 sourcePort 输出传给 targetPort 输入（支持 v1 线性与 v2 条件/并行分支）。 */
 export interface WorkflowDataEdge {
   id: string;
   sourceNodeId: string;
-  sourcePort: "output";
+  sourcePort: "output" | "true" | "false" | (string & {});
   targetNodeId: string;
-  targetPort: "input";
+  targetPort: string;
+  label?: string;
+  kind?: "data";
 }
 
 export interface WorkflowGraph {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   nodes: WorkflowGraphNode[];
   edges: WorkflowDataEdge[];
 }
@@ -338,6 +384,7 @@ export interface WorkflowRun {
   finishedAt: number;
   planVersion?: number;
   resumedFromRunId?: string | null;
+  forkFromStepId?: string | null;
 }
 
 export type WorkflowStepStatus = "pending" | "running" | "succeeded" | "failed" | "skipped" | "needs_review";
@@ -354,6 +401,10 @@ export interface WorkflowStepRun {
   attempts: number;
   startedAt: number | null;
   finishedAt: number | null;
+  nodeConfigHash?: string | null;
+  reusedFromRunId?: string | null;
+  latencyMs?: number | null;
+  costUsd?: number;
 }
 
 export interface WorkflowCheckpoint {
@@ -367,6 +418,8 @@ export interface WorkflowCheckpoint {
   leaseOwner: string | null;
   leaseExpiresAt: number | null;
   updatedAt: number;
+  stateJson?: string | null;
+  leaseEpoch?: number;
 }
 
 export interface UpsertWorkflowInput {

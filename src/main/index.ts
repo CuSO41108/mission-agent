@@ -12,6 +12,7 @@ import {
   globalShortcut,
   nativeImage,
   safeStorage,
+  session,
   shell,
   ipcMain,
 } from "electron";
@@ -276,6 +277,27 @@ if (!gotLock) {
   app.quit();
 }
 
+const PROD_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: file:; connect-src 'self'";
+const DEV_CSP =
+  "default-src 'self' http://localhost:* http://127.0.0.1:*; script-src 'self' 'unsafe-inline' 'unsafe-eval' http://localhost:* http://127.0.0.1:*; style-src 'self' 'unsafe-inline' http://localhost:* http://127.0.0.1:*; img-src 'self' data: blob: file: http://localhost:* http://127.0.0.1:*; connect-src 'self' http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*";
+
+function installContentSecurityPolicy(): void {
+  const csp = process.env.ELECTRON_RENDERER_URL ? DEV_CSP : PROD_CSP;
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const responseHeaders: Record<string, string[]> = {};
+    if (details.responseHeaders) {
+      for (const [key, value] of Object.entries(details.responseHeaders)) {
+        if (key.toLowerCase() !== "content-security-policy") {
+          responseHeaders[key] = value;
+        }
+      }
+    }
+    responseHeaders["Content-Security-Policy"] = [csp];
+    callback({ responseHeaders });
+  });
+}
+
 // ============ 窗口创建 ============
 function createWindow(): void {
   mainWindow = new BrowserWindow({
@@ -288,8 +310,8 @@ function createWindow(): void {
     backgroundColor: "#0a0b0d",
     autoHideMenuBar: true,
     webPreferences: {
-      preload: path.join(__dirname, "../preload/index.mjs"),
-      sandbox: false,
+      preload: path.join(__dirname, "../preload/index.cjs"),
+      sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
     },
@@ -998,6 +1020,7 @@ app.whenReady().then(() => {
     console.log(`[integration] 已将 ${migratedIntegrationSecrets} 个适配器的旧凭据迁入系统安全存储`);
   }
   initAppConfig();
+  installContentSecurityPolicy();
   createWindow();
   if (getConfig().system.trayIcon) createTray();
   runtimeBridge = createRuntimeBridge({

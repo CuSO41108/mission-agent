@@ -7,7 +7,7 @@ import type {
   WorkflowGraph,
   WorkflowRule,
   WorkflowRun,
-  WorkflowStepRun,
+  WorkflowStepRunRecord,
   WorkflowStepStatus,
   WorkflowTrigger,
 } from "../../shared/types";
@@ -38,9 +38,11 @@ export function mapWorkflow(row: DbRow): WorkflowRule {
   const storedGraph = parseJson<WorkflowGraph | null>(row.graph, null);
   return {
     ...base,
-    graph: storedGraph?.schemaVersion === 1 && Array.isArray(storedGraph.nodes)
-      ? storedGraph
-      : graphFromLegacy(base),
+    graph:
+      (storedGraph?.schemaVersion === 1 || storedGraph?.schemaVersion === 2) &&
+      Array.isArray(storedGraph.nodes)
+        ? storedGraph
+        : graphFromLegacy(base),
   };
 }
 
@@ -144,8 +146,8 @@ export const WorkflowRunRepository = {
     const db = getDb();
     db.prepare(
       `INSERT INTO workflow_runs
-        (id, workflow_id, status, trigger_type, folder_id, message, started_at, finished_at, plan_version, resumed_from_run_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        (id, workflow_id, status, trigger_type, folder_id, message, started_at, finished_at, plan_version, resumed_from_run_id, fork_from_step_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
     ).run(
       run.id,
       run.workflowId,
@@ -157,15 +159,24 @@ export const WorkflowRunRepository = {
       run.finishedAt,
       run.planVersion ?? 1,
       run.resumedFromRunId ?? null,
+      run.forkFromStepId ?? null,
     );
   },
 
   update(run: WorkflowRun): void {
     getDb().prepare(
       `UPDATE workflow_runs
-       SET status = ?, message = ?, finished_at = ?, plan_version = ?, resumed_from_run_id = ?
+       SET status = ?, message = ?, finished_at = ?, plan_version = ?, resumed_from_run_id = ?, fork_from_step_id = ?
        WHERE id = ?;`,
-    ).run(run.status, run.message, run.finishedAt, run.planVersion ?? 1, run.resumedFromRunId ?? null, run.id);
+    ).run(
+      run.status,
+      run.message,
+      run.finishedAt,
+      run.planVersion ?? 1,
+      run.resumedFromRunId ?? null,
+      run.forkFromStepId ?? null,
+      run.id,
+    );
   },
 
   findById(id: string): WorkflowRun | null {
@@ -194,10 +205,11 @@ function mapRun(row: DbRow): WorkflowRun {
     finishedAt: Number(row.finished_at),
     planVersion: Number(row.plan_version ?? 1),
     resumedFromRunId: row.resumed_from_run_id ? String(row.resumed_from_run_id) : null,
+    forkFromStepId: row.fork_from_step_id ? String(row.fork_from_step_id) : null,
   };
 }
 
-function mapStep(row: DbRow): WorkflowStepRun {
+function mapStep(row: DbRow): WorkflowStepRunRecord {
   return {
     runId: String(row.run_id),
     stepId: String(row.step_id),
@@ -210,6 +222,10 @@ function mapStep(row: DbRow): WorkflowStepRun {
     attempts: Number(row.attempts ?? 0),
     startedAt: toNumberOrNull(row.started_at),
     finishedAt: toNumberOrNull(row.finished_at),
+    nodeConfigHash: row.node_config_hash ? String(row.node_config_hash) : null,
+    reusedFromRunId: row.reused_from_run_id ? String(row.reused_from_run_id) : null,
+    latencyMs: toNumberOrNull(row.latency_ms),
+    costUsd: Number(row.cost_usd ?? 0),
   };
 }
 
@@ -223,11 +239,11 @@ export const WorkflowStepRunRepository = {
     for (const stepId of stepIds) statement.run(runId, stepId, `${runId}:${stepId}`);
   },
 
-  list(runId: string): WorkflowStepRun[] {
+  list(runId: string): WorkflowStepRunRecord[] {
     return (getDb().prepare("SELECT * FROM workflow_step_runs WHERE run_id = ? ORDER BY rowid;").all(runId) as DbRow[]).map(mapStep);
   },
 
-  find(runId: string, stepId: string): WorkflowStepRun | null {
+  find(runId: string, stepId: string): WorkflowStepRunRecord | null {
     const row = getDb().prepare("SELECT * FROM workflow_step_runs WHERE run_id = ? AND step_id = ?;").get(runId, stepId) as DbRow | undefined;
     return row ? mapStep(row) : null;
   },
@@ -268,6 +284,8 @@ function mapCheckpoint(row: DbRow): WorkflowCheckpoint {
     leaseOwner: row.lease_owner ? String(row.lease_owner) : null,
     leaseExpiresAt: toNumberOrNull(row.lease_expires_at),
     updatedAt: Number(row.updated_at),
+    stateJson: row.state_json ? String(row.state_json) : null,
+    leaseEpoch: Number(row.lease_epoch ?? 0),
   };
 }
 

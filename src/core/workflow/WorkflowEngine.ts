@@ -230,6 +230,11 @@ async function executeNode(
       changedFolderIds.add(targetFolderId);
       return { message: `保存产物：${node.config.artifactName || node.label}`, output: result.output, outputRef: result.outputRef };
     }
+    case "router":
+    case "join":
+    case "approval_gate":
+    case "mcp_tool":
+      throw new Error(`节点类型“${node.type}”需要工作流 DAG v2 运行时执行`);
   }
 }
 

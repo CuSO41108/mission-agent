@@ -22,7 +22,7 @@ test("Schema v9: 全新数据库正确建表、开启 PRAGMA 硬化并支持所�
     migrateDatabase();
 
     assert.equal(getSchemaVersion(), SCHEMA_VERSION);
-    assert.equal(SCHEMA_VERSION, 9);
+    assert.ok(SCHEMA_VERSION >= 9);
 
     const busyTimeout = db.prepare("PRAGMA busy_timeout;").get() as { timeout: number };
     const synchronous = db.prepare("PRAGMA synchronous;").get() as { synchronous: number };
@@ -114,7 +114,7 @@ test("Schema v9: 全新数据库正确建表、开启 PRAGMA 硬化并支持所�
 
     // 重复调用 migrateDatabase 应保持幂等
     migrateDatabase();
-    assert.equal(getSchemaVersion(), 9);
+    assert.equal(getSchemaVersion(), SCHEMA_VERSION);
   } finally {
     closeDatabase();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -237,10 +237,10 @@ test("Schema v9: 旧 v8 数据库执行 12-Step Table Rebuild 完整保留 agent
       db.prepare("UPDATE agent_runs SET status = 'waiting_approval' WHERE id = 'ar-v8-2';").run();
     });
 
-    // 执行 v8 -> v9 升级迁移
+    // 执行 v8 -> 最新版本升级迁移
     migrateDatabase();
 
-    assert.equal(getSchemaVersion(), 9);
+    assert.equal(getSchemaVersion(), SCHEMA_VERSION);
     const fkEnabled = db.prepare("PRAGMA foreign_keys;").get() as { foreign_keys: number };
     assert.equal(fkEnabled.foreign_keys, 1);
 

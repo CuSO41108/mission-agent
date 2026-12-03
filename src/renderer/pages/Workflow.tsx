@@ -49,6 +49,10 @@ const actionLabels = {
   notify: "发送应用内通知",
   send_feishu_message: "发送飞书消息",
   save_artifact: "保存产物",
+  router: "条件路由",
+  join: "分支汇合",
+  approval_gate: "人工审批门",
+  mcp_tool: "调用 MCP 工具",
 } as const;
 
 function actionConfig(type: WorkflowAction["type"], profiles: ModelProfile[]): WorkflowAction["config"] {
