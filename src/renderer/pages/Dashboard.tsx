@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useMissionStore } from "@/store/useMissionStore";
 import StatStrip from "@/components/dashboard/StatStrip";
+import RouterHealthCard from "@/components/dashboard/RouterHealthCard";
 import FocusCard from "@/components/dashboard/FocusCard";
 import OverdueRadar from "@/components/dashboard/OverdueRadar";
 import AgentFeed from "@/components/dashboard/AgentFeed";
@@ -122,6 +123,9 @@ export default function Dashboard() {
 
       {/* 统计条 */}
       <StatStrip folders={visibleFolders} activities={activities} />
+
+      {/* Phase 2: 模型路由健康与预算遥测 */}
+      <RouterHealthCard />
 
       {/* 主网格：今日焦点（左大）+ 进度环 + 逾期雷达 */}
       <div className="grid grid-cols-12 gap-4">

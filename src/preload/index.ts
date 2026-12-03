@@ -25,6 +25,11 @@ import type {
   UpsertWorkflowInput,
   WorkflowRun,
   WorkflowStepRun,
+  WorkflowRunDetail,
+  ForkWorkflowRunInput,
+  ForkAgentRunInput,
+  UsageSummary,
+  RouterHealthSnapshot,
   CopilotModelResult,
   CopilotDraft,
   AgentRunRecord,
@@ -120,6 +125,10 @@ const api = {
     ipcRenderer.invoke("workflow:runs", id) as Promise<WorkflowRun[]>,
   getWorkflowSteps: (runId: string) =>
     ipcRenderer.invoke("workflow:steps", runId) as Promise<WorkflowStepRun[]>,
+  getWorkflowRunDetail: (runId: string) =>
+    ipcRenderer.invoke("workflow:getRunDetail", runId) as Promise<WorkflowRunDetail | null>,
+  forkWorkflowRun: (input: ForkWorkflowRunInput) =>
+    ipcRenderer.invoke("workflow:forkRun", input) as Promise<WorkflowRun>,
 
   // ============ 写操作（Phase 5） ============
   // folder 状态变更
@@ -204,6 +213,20 @@ const api = {
     ipcRenderer.invoke("agent:retryRun", runId) as Promise<
       { ok: true; run: AgentRunRecord } | { ok: false; error: string }
     >,
+  forkAgentRun: (input: ForkAgentRunInput) =>
+    ipcRenderer.invoke("agent:forkRun", input) as Promise<{
+      ok: boolean;
+      run?: AgentRunRecord;
+      error?: string;
+    }>,
+
+  // ============ Phase 2: ModelRouter 遥测与熔断器 ============
+  getUsageSummary: (rangeDays?: number) =>
+    ipcRenderer.invoke("router:getUsageSummary", rangeDays) as Promise<UsageSummary>,
+  getRouterHealth: () =>
+    ipcRenderer.invoke("router:getHealth") as Promise<RouterHealthSnapshot>,
+  resetModelCircuitBreaker: (profileId: string) =>
+    ipcRenderer.invoke("router:resetCircuitBreaker", profileId) as Promise<RouterHealthSnapshot>,
 
   // ============ Phase 1: HITL 审批 ============
   listPendingApprovals: () =>

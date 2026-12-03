@@ -10,11 +10,13 @@ import {
   Clock3,
   FileCode2,
   GitBranch,
+  GitFork,
   Loader2,
   RefreshCw,
   ShieldAlert,
   Sparkles,
   Wrench,
+  X,
   XCircle,
 } from "lucide-react";
 import { useMissionStore } from "@/store/useMissionStore";
@@ -22,10 +24,12 @@ import { usePreferences } from "@/i18n";
 import { shortTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { AgentRunRecord, AgentRunStepRecord, RiskTier } from "@/types";
+import type { ModelProfile } from "@core/config";
 
 interface RunTraceWaterfallProps {
   run: AgentRunRecord | null;
   folderName?: string;
+  onForkedRun?: (forkedRun: AgentRunRecord) => void;
 }
 
 interface ArtifactSliceState {
@@ -110,9 +114,14 @@ function stepTypeIcon(stepType: AgentRunStepRecord["stepType"]) {
   }
 }
 
-export default function RunTraceWaterfall({ run, folderName }: RunTraceWaterfallProps) {
+export default function RunTraceWaterfall({
+  run,
+  folderName,
+  onForkedRun,
+}: RunTraceWaterfallProps) {
   const { text: t } = usePreferences();
   const loadRunSteps = useMissionStore((s) => s.loadRunSteps);
+  const setSelectedRunId = useMissionStore((s) => s.setSelectedRunId);
   const openApprovalDrawer = useMissionStore((s) => s.openApprovalDrawer);
   const rawSteps = useMissionStore((s) => (run ? s.stepsByRunId[run.id] : undefined));
   const steps = useMemo(() => rawSteps ?? [], [rawSteps]);
@@ -131,13 +140,79 @@ export default function RunTraceWaterfall({ run, folderName }: RunTraceWaterfall
   const [expandedStepIds, setExpandedStepIds] = useState<Record<string, boolean>>({});
   const [artifactSlices, setArtifactSlices] = useState<Record<string, ArtifactSliceState>>({});
   const [reasoningExpanded, setReasoningExpanded] = useState(true);
+  const [modelProfiles, setModelProfiles] = useState<ModelProfile[]>([]);
+  const [forkPopoverStepId, setForkPopoverStepId] = useState<string | null>(null);
+  const [forkModelOverride, setForkModelOverride] = useState<string>("");
+  const [forkDryRun, setForkDryRun] = useState<boolean>(true);
+  const [forkNote, setForkNote] = useState<string>("");
+  const [forkSubmitting, setForkSubmitting] = useState<boolean>(false);
+  const [forkError, setForkError] = useState<string>("");
+
+  useEffect(() => {
+    const api = window.missionConsole;
+    if (typeof api?.getConfig !== "function") return;
+    void api
+      .getConfig()
+      .then((cfg) => setModelProfiles(cfg.models.profiles))
+      .catch(() => setModelProfiles([]));
+  }, []);
 
   useEffect(() => {
     if (!run?.id) return;
     void loadRunSteps(run.id);
     setExpandedStepIds({});
     setArtifactSlices({});
+    setForkPopoverStepId(null);
+    setForkError("");
   }, [run?.id, loadRunSteps]);
+
+  const openForkPopover = (step: AgentRunStepRecord) => {
+    if (forkPopoverStepId === step.id) {
+      setForkPopoverStepId(null);
+      return;
+    }
+    setForkPopoverStepId(step.id);
+    setForkModelOverride(step.modelProfileId ?? "");
+    setForkDryRun(true);
+    setForkNote("");
+    setForkError("");
+  };
+
+  const submitAgentFork = async (step: AgentRunStepRecord) => {
+    if (!run || forkSubmitting) return;
+    const api = window.missionConsole;
+    if (typeof api?.forkAgentRun !== "function") {
+      setForkError(
+        t(
+          "当前运行时未注册 Agent 分叉重放接口 (agent:forkRun)。",
+          "Agent fork IPC (agent:forkRun) is not available in this runtime.",
+        ),
+      );
+      return;
+    }
+    setForkSubmitting(true);
+    setForkError("");
+    try {
+      const result = await api.forkAgentRun({
+        sourceRunId: run.id,
+        fromStepIndex: step.stepIndex,
+        ...(forkNote.trim() ? { overrideMessage: forkNote.trim() } : {}),
+        modelProfileOverride: forkModelOverride || null,
+        dryRunSideEffects: forkDryRun,
+      });
+      if (!result.ok || !result.run) {
+        setForkError(result.error || t("分叉重放失败", "Failed to fork agent run"));
+        return;
+      }
+      setForkPopoverStepId(null);
+      setSelectedRunId(result.run.id);
+      onForkedRun?.(result.run);
+    } catch (caught) {
+      setForkError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setForkSubmitting(false);
+    }
+  };
 
   const timelineBounds = useMemo(() => {
     if (!steps.length) {
@@ -268,6 +343,15 @@ export default function RunTraceWaterfall({ run, folderName }: RunTraceWaterfall
               >
                 {effectiveStatus.toUpperCase()}
               </span>
+              {run.parentRunId && (
+                <span
+                  className="chip border-violet/40 bg-violet/10 text-violet data-mono font-semibold"
+                  title={`Forked from ${run.parentRunId}`}
+                >
+                  <GitFork className="w-2.5 h-2.5" />
+                  FORK #{run.forkFromStepIndex ?? 0}
+                </span>
+              )}
               {folderName && (
                 <span className="text-[11px] text-ink-muted truncate">{folderName}</span>
               )}
@@ -428,73 +512,116 @@ export default function RunTraceWaterfall({ run, folderName }: RunTraceWaterfall
                   : null;
               const stepTokens = (step.promptTokens ?? 0) + (step.completionTokens ?? 0);
               const artifact = artifactSlices[step.id];
+              const isReused = Boolean(step.reusedFromRunId);
+              const canForkStep =
+                step.stepType === "llm_turn" &&
+                (step.status === "succeeded" || step.status === "failed");
+              const isForkOpen = forkPopoverStepId === step.id;
 
               return (
                 <div
                   key={step.id}
                   className={cn(
                     "border rounded transition-colors bg-obsidian-800",
-                    expanded
+                    expanded || isForkOpen
                       ? "border-phosphor-400/45"
                       : "border-obsidian-700 hover:border-obsidian-600",
                   )}
                 >
-                  <button
-                    type="button"
-                    onClick={() => toggleStep(step.id)}
-                    className="w-full px-3 py-2 text-left flex flex-col gap-1.5"
-                  >
-                    {/* Top Line: step index, type, label, risk pill, telemetry */}
-                    <div className="flex items-center gap-2 min-w-0">
-                      {expanded ? (
-                        <ChevronDown className="w-3 h-3 text-ink-faint shrink-0" />
-                      ) : (
-                        <ChevronRight className="w-3 h-3 text-ink-faint shrink-0" />
-                      )}
-                      <span
-                        className={cn("w-2 h-2 rounded-full shrink-0", stepStatusDot(step.status))}
-                        title={step.status}
-                      />
-                      <span className="text-[10px] data-mono text-ink-faint shrink-0">
-                        #{step.stepIndex}
-                        {step.subIndex > 0 ? `.${step.subIndex}` : ""}
-                      </span>
-                      <Icon className="w-3 h-3 text-ink-muted shrink-0" strokeWidth={1.75} />
-                      <span className="text-[11px] font-medium text-ink truncate">
-                        {step.toolName || step.model || step.stepType}
-                      </span>
-                      <span className="text-[9px] data-mono px-1.5 py-0.5 rounded bg-obsidian-850 border border-obsidian-700 text-ink-faint shrink-0">
-                        {step.stepType}
-                      </span>
-                      {step.riskTier && (
+                  <div className="px-3 py-2 flex flex-col gap-1.5">
+                    {/* Top Line: step index, type, label, risk pill, reused badge, fork button, telemetry */}
+                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => toggleStep(step.id)}
+                        className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                      >
+                        {expanded ? (
+                          <ChevronDown className="w-3 h-3 text-ink-faint shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3 h-3 text-ink-faint shrink-0" />
+                        )}
                         <span
-                          className={cn(
-                            "text-[9px] data-mono px-1.5 py-0.5 rounded border font-semibold shrink-0",
-                            riskTierStyle(step.riskTier),
-                          )}
-                        >
-                          {step.riskTier}
+                          className={cn("w-2 h-2 rounded-full shrink-0", stepStatusDot(step.status))}
+                          title={step.status}
+                        />
+                        <span className="text-[10px] data-mono text-ink-faint shrink-0">
+                          #{step.stepIndex}
+                          {step.subIndex > 0 ? `.${step.subIndex}` : ""}
                         </span>
-                      )}
-                      <div className="ml-auto flex items-center gap-2.5 text-[10px] data-mono text-ink-faint shrink-0">
-                        {step.ttftMs !== null && step.ttftMs !== undefined && (
+                        <Icon className="w-3 h-3 text-ink-muted shrink-0" strokeWidth={1.75} />
+                        <span className="text-[11px] font-medium text-ink truncate">
+                          {step.toolName || step.model || step.stepType}
+                        </span>
+                        <span className="text-[9px] data-mono px-1.5 py-0.5 rounded bg-obsidian-850 border border-obsidian-700 text-ink-faint shrink-0">
+                          {step.stepType}
+                        </span>
+                        {step.riskTier && (
+                          <span
+                            className={cn(
+                              "text-[9px] data-mono px-1.5 py-0.5 rounded border font-semibold shrink-0",
+                              riskTierStyle(step.riskTier),
+                            )}
+                          >
+                            {step.riskTier}
+                          </span>
+                        )}
+                        {isReused && (
+                          <span
+                            className="text-[9px] data-mono px-1.5 py-0.5 rounded border border-jade/45 bg-jade/12 text-jade font-semibold shrink-0"
+                            title={`Reused from run ${step.reusedFromRunId}`}
+                          >
+                            REUSED · $0 · 0ms
+                          </span>
+                        )}
+                      </button>
+
+                      <div className="ml-auto flex items-center gap-2 text-[10px] data-mono text-ink-faint shrink-0">
+                        {!isReused && step.ttftMs !== null && step.ttftMs !== undefined && (
                           <span title="Time To First Token">
                             TTFT {formatDurationMs(step.ttftMs)}
                           </span>
                         )}
-                        <span className="text-ink-muted">{formatDurationMs(durationMs)}</span>
+                        <span className="text-ink-muted">
+                          {isReused ? "0ms" : formatDurationMs(durationMs)}
+                        </span>
                         {stepTokens > 0 && <span>{stepTokens} tok</span>}
+                        {canForkStep && (
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              openForkPopover(step);
+                            }}
+                            className={cn(
+                              "inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors",
+                              isForkOpen
+                                ? "border-phosphor-400 bg-phosphor-400/20 text-phosphor-500"
+                                : "border-phosphor-400/35 bg-phosphor-400/8 text-phosphor-500 hover:bg-phosphor-400/18",
+                            )}
+                          >
+                            <GitFork className="w-2.5 h-2.5" />
+                            {t("Fork & Replay", "Fork & Replay")}
+                          </button>
+                        )}
                       </div>
                     </div>
 
                     {/* Horizontal Waterfall Bar */}
-                    <div className="pl-5 pr-1">
+                    <button
+                      type="button"
+                      onClick={() => toggleStep(step.id)}
+                      className="pl-5 pr-1 text-left w-full"
+                    >
                       <div className="relative h-2 w-full rounded-full bg-obsidian-900 overflow-hidden">
                         <div
-                          className={cn("absolute top-0 bottom-0 rounded-full", stepBarColor(step))}
+                          className={cn(
+                            "absolute top-0 bottom-0 rounded-full",
+                            isReused ? "bg-jade/65" : stepBarColor(step),
+                          )}
                           style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                         >
-                          {ttftPct !== null && (
+                          {!isReused && ttftPct !== null && (
                             <div
                               className="absolute top-0 bottom-0 left-0 bg-white/35 rounded-l-full"
                               style={{ width: `${ttftPct}%` }}
@@ -503,8 +630,113 @@ export default function RunTraceWaterfall({ run, folderName }: RunTraceWaterfall
                           )}
                         </div>
                       </div>
+                    </button>
+                  </div>
+
+                  {/* Compact Inline Fork & Replay Popover */}
+                  {isForkOpen && (
+                    <div
+                      className="mx-3 mb-2.5 p-2.5 rounded border border-phosphor-400/45 bg-obsidian-850/95 space-y-2 text-[11px]"
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[11px] font-semibold text-phosphor-500">
+                          <GitFork className="w-3.5 h-3.5" />
+                          {t(
+                            `从步骤 #${step.stepIndex} 分叉重放（上游自动复用）`,
+                            `Fork & Replay from step #${step.stepIndex} (upstream reused)`,
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setForkPopoverStepId(null)}
+                          className="text-ink-faint hover:text-ink"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <label className="block space-y-1">
+                          <span className="block text-[10px] text-ink-muted">
+                            {t("切换模型配置 (可选)", "Model profile override (optional)")}
+                          </span>
+                          <select
+                            className="input py-1 px-2 text-[11px]"
+                            value={forkModelOverride}
+                            onChange={(event) => setForkModelOverride(event.target.value)}
+                          >
+                            <option value="">
+                              {t("保持原模型配置", "Keep original model profile")}
+                            </option>
+                            {modelProfiles.map((profile) => (
+                              <option key={profile.id} value={profile.id}>
+                                {profile.name} · {profile.model}
+                                {profile.tier ? ` [${profile.tier}]` : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+
+                        <label className="block space-y-1">
+                          <span className="block text-[10px] text-ink-muted">
+                            {t("覆写补充说明 (可选)", "Override note / instruction (optional)")}
+                          </span>
+                          <input
+                            type="text"
+                            className="input py-1 px-2 text-[11px]"
+                            value={forkNote}
+                            onChange={(event) => setForkNote(event.target.value)}
+                            placeholder={t("例如：改用更简洁的结论格式", "e.g. Use a more concise output")}
+                          />
+                        </label>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
+                        <label className="flex items-center gap-1.5 text-[10px] text-ink-muted cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={forkDryRun}
+                            onChange={(event) => setForkDryRun(event.target.checked)}
+                          />
+                          <span>
+                            {t(
+                              "演练模式：跳过外部副作用 (dryRunSideEffects)",
+                              "Dry-run side effects (dryRunSideEffects)",
+                            )}
+                          </span>
+                        </label>
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setForkPopoverStepId(null)}
+                            disabled={forkSubmitting}
+                            className="btn-ghost py-1 px-2.5 text-[10px]"
+                          >
+                            {t("取消", "Cancel")}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={forkSubmitting}
+                            onClick={() => void submitAgentFork(step)}
+                            className="btn-phosphor py-1 px-2.5 text-[10px]"
+                          >
+                            {forkSubmitting ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <GitFork className="w-3 h-3" />
+                            )}
+                            {t("确认分叉重放", "Run Fork")}
+                          </button>
+                        </div>
+                      </div>
+
+                      {forkError && (
+                        <p className="text-[10px] text-coral data-mono">{forkError}</p>
+                      )}
                     </div>
-                  </button>
+                  )}
 
                   {/* Expanded Step Inspector */}
                   {expanded && (
