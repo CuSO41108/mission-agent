@@ -25,7 +25,10 @@ export function loadConfig(configPath: string): AppConfig {
       return DEFAULT_CONFIG;
     }
     const raw = fs.readFileSync(configPath, "utf-8");
-    const parsed = yamlLoad(raw) as Partial<AppConfig>;
+    const parsed = yamlLoad(raw) as Partial<AppConfig> | null | undefined;
+    if (!parsed || typeof parsed !== "object") {
+      return DEFAULT_CONFIG;
+    }
     return mergeConfig(DEFAULT_CONFIG, parsed);
   } catch (err) {
     console.error(

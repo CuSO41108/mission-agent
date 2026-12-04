@@ -1,7 +1,7 @@
 // Todo Repository · 待办 CRUD（支持父子嵌套）
 
 import { getDb } from "../db/client";
-import type { Todo, Assignee, AgentTaskType, ArtifactFormat, UpdateTodoAssignmentInput } from "../../renderer/types";
+import type { Todo, Assignee, AgentTaskType, ArtifactFormat, UpdateTodoAssignmentInput } from "../../shared/types";
 import { toBool, toNumberOrNull, type DbRow } from "./base";
 
 export function mapTodo(row: DbRow): Todo {

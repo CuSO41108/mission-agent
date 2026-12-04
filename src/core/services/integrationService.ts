@@ -8,7 +8,7 @@ import type {
   IntegrationAuthType,
   IntegrationSecretKey,
   UpsertIntegrationInput,
-} from "../../renderer/types";
+} from "../../shared/types";
 import type { StoredIntegrationConfig } from "../repositories/integrationRepository";
 import {
   applyIntegrationSecrets,

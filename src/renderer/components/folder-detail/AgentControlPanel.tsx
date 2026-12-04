@@ -14,6 +14,7 @@ import {
   PlayCircle,
   Power,
   Settings2,
+  ShieldAlert,
   Workflow,
   XCircle,
   Zap,
@@ -22,11 +23,11 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import type {
   AgentConfig,
+  AgentRunRecord,
   AgentTaskType,
   TaskFolder,
   WorkflowRun,
 } from "@/types";
-import type { AgentRunRecord } from "../../../core/agent";
 import { useMissionStore } from "@/store/useMissionStore";
 import { flattenTodos } from "@/lib/missionStats";
 import { relativeTime, shortTime } from "@/lib/format";
@@ -67,6 +68,11 @@ export default function AgentControlPanel({ folder }: AgentControlPanelProps) {
   const updateAgentConfig = useMissionStore((state) => state.updateAgentConfig);
   const runAgentOnce = useMissionStore((state) => state.runAgentOnce);
   const workflows = useMissionStore((state) => state.workflows);
+  const runtimeVersion = useMissionStore((state) => state.runtimeVersion);
+  const stepsByRunId = useMissionStore((state) => state.stepsByRunId);
+  const streamingTextByRunId = useMissionStore((state) => state.streamingTextByRunId);
+  const liveRunStatusByRunId = useMissionStore((state) => state.liveRunStatusByRunId);
+  const openApprovalDrawer = useMissionStore((state) => state.openApprovalDrawer);
   const [running, setRunning] = useState(false);
   const [runMessage, setRunMessage] = useState("");
   const [scheduler, setScheduler] = useState<SchedulerStatus | null>(null);
@@ -182,15 +188,23 @@ export default function AgentControlPanel({ folder }: AgentControlPanelProps) {
     }
   }, [folder.id]);
 
+  // Event-driven refresh (removed 2,000ms setInterval polling)
   useEffect(() => {
     void Promise.all([loadScheduler(), loadModelStatus(), loadAgentRuns()]);
-    const timer = window.setInterval(() => void Promise.all([loadScheduler(), loadModelStatus(), loadAgentRuns()]), 2_000);
-    return () => window.clearInterval(timer);
-  }, [loadAgentRuns, loadModelStatus, loadScheduler]);
+  }, [loadAgentRuns, loadModelStatus, loadScheduler, runtimeVersion]);
+
+  useEffect(() => {
+    const unsubscribe = window.missionConsole?.onAgentEvent?.(() => {
+      void Promise.all([loadScheduler(), loadAgentRuns()]);
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, [loadAgentRuns, loadScheduler]);
 
   useEffect(() => {
     void loadWorkflowRuns();
-  }, [loadWorkflowRuns]);
+  }, [loadWorkflowRuns, runtimeVersion]);
 
   const runNow = async () => {
     if (running || executionBlockers.length > 0) return;
@@ -240,19 +254,32 @@ export default function AgentControlPanel({ folder }: AgentControlPanelProps) {
     { key: "create_subtask", label: t("建子任务", "Create subtask"), icon: ListPlus },
   ] as const;
   const latestWorkflowRun = workflowRuns[0] ?? null;
-  const activeFolderRun = agentRuns.find((run) => run.status === "queued" || run.status === "running") ?? null;
+  const activeFolderRun =
+    agentRuns.find((run) => {
+      const effective = liveRunStatusByRunId[run.id]?.status ?? run.status;
+      return effective === "queued" || effective === "running" || effective === "waiting_approval";
+    }) ?? null;
+  const activeRunStatus = activeFolderRun
+    ? liveRunStatusByRunId[activeFolderRun.id]?.status ?? activeFolderRun.status
+    : null;
+  const activeRunSteps = activeFolderRun ? stepsByRunId[activeFolderRun.id] ?? [] : [];
+  const latestActiveStep = activeRunSteps[activeRunSteps.length - 1] ?? null;
+  const activeStreamSnippet = activeFolderRun ? streamingTextByRunId[activeFolderRun.id] ?? "" : "";
 
-  const statusTitle = activeFolderRun?.status === "queued"
-    ? t("已排队，等待资源", "Queued for resources")
-    : running || activeFolderRun?.status === "running"
-      ? t("正在执行", "Running")
-    : latestRunFailed
-      ? t("最近执行失败", "Last run failed")
-      : latestAgentEvent
-        ? t("最近执行成功", "Last run succeeded")
-        : config.enabled
-          ? t("等待首次执行", "Waiting for first run")
-          : t("尚未启用托管", "Agent disabled");
+  const statusTitle =
+    activeRunStatus === "waiting_approval"
+      ? t("等待人工审批 (HITL)", "Waiting for approval (HITL)")
+      : activeRunStatus === "queued"
+        ? t("已排队，等待资源", "Queued for resources")
+        : running || activeRunStatus === "running"
+          ? t("正在执行", "Running")
+          : latestRunFailed
+            ? t("最近执行失败", "Last run failed")
+            : latestAgentEvent
+              ? t("最近执行成功", "Last run succeeded")
+              : config.enabled
+                ? t("等待首次执行", "Waiting for first run")
+                : t("尚未启用托管", "Agent disabled");
 
   return (
     <div className="flex flex-col h-full">
@@ -364,24 +391,72 @@ export default function AgentControlPanel({ folder }: AgentControlPanelProps) {
         <section className="px-3 py-2.5 border border-white/8">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[10px] text-ink-faint">
-              <Activity className="w-3 h-3 text-violet" /> {t("最近 Run", "Recent Runs")}
+              <Activity className="w-3 h-3 text-violet" /> {t("最近 Run 与实时步骤", "Recent Runs & Live Trace")}
             </div>
-            <Link to="/agents" className="text-[9px] text-phosphor-600 hover:underline">
-              {t("打开运行控制台", "Open Run console")}
+            <Link
+              to={activeFolderRun ? `/agents?runId=${activeFolderRun.id}` : "/agents"}
+              className="text-[9px] text-phosphor-600 hover:underline"
+            >
+              {t("打开轨迹瀑布图", "Open Trace")}
             </Link>
           </div>
+          {activeRunStatus === "waiting_approval" && (
+            <button
+              type="button"
+              onClick={openApprovalDrawer}
+              className="mt-2 w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded border border-amber-500/45 bg-amber-500/12 text-[10px] font-semibold text-amber-500 hover:bg-amber-500/20 transition-colors"
+            >
+              <ShieldAlert className="w-3 h-3" />
+              {t("当前 Run 等待审批 · 点击处理", "Run awaiting approval · Review now")}
+            </button>
+          )}
+          {(latestActiveStep || activeStreamSnippet) && activeFolderRun && (
+            <div className="mt-2 px-2 py-1.5 rounded border border-phosphor-400/25 bg-phosphor-400/5 space-y-1">
+              {latestActiveStep && (
+                <div className="flex items-center gap-1.5 text-[9px] data-mono text-phosphor-500">
+                  <Loader2 className={cn("w-2.5 h-2.5", latestActiveStep.status === "running" && "animate-spin")} />
+                  <span className="truncate">
+                    #{latestActiveStep.stepIndex} {latestActiveStep.toolName || latestActiveStep.stepType}
+                  </span>
+                  <span className="ml-auto uppercase">{latestActiveStep.status}</span>
+                </div>
+              )}
+              {activeStreamSnippet && (
+                <p className="text-[10px] text-ink-muted line-clamp-2 leading-snug">
+                  {activeStreamSnippet.slice(-160)}
+                </p>
+              )}
+            </div>
+          )}
           <div className="mt-2 space-y-1">
-            {agentRuns.slice(0, 5).map((run) => (
-              <div key={run.id} className="flex items-center gap-2 text-[9px] data-mono text-ink-faint">
-                <span className={cn(
-                  "w-1.5 h-1.5 rounded-full shrink-0",
-                  run.status === "succeeded" ? "bg-jade" : run.status === "failed" ? "bg-coral" : run.status === "cancelled" ? "bg-ink-faint" : "bg-amber-400",
-                )} />
-                <span className="uppercase">{run.status}</span>
-                <span>· {run.source}</span>
-                <span className="ml-auto">{shortTime(run.queuedAt)}</span>
-              </div>
-            ))}
+            {agentRuns.slice(0, 5).map((run) => {
+              const effectiveStatus = liveRunStatusByRunId[run.id]?.status ?? run.status;
+              return (
+                <Link
+                  key={run.id}
+                  to={`/agents?runId=${run.id}`}
+                  className="flex items-center gap-2 text-[9px] data-mono text-ink-faint hover:text-ink transition-colors py-0.5"
+                >
+                  <span
+                    className={cn(
+                      "w-1.5 h-1.5 rounded-full shrink-0",
+                      effectiveStatus === "succeeded"
+                        ? "bg-jade"
+                        : effectiveStatus === "failed" || effectiveStatus === "interrupted"
+                          ? "bg-coral"
+                          : effectiveStatus === "cancelled"
+                            ? "bg-ink-faint"
+                            : effectiveStatus === "running"
+                              ? "bg-phosphor-400 animate-pulse-dot"
+                              : "bg-amber-500",
+                    )}
+                  />
+                  <span className="uppercase">{effectiveStatus}</span>
+                  <span>· {run.source}</span>
+                  <span className="ml-auto">{shortTime(run.queuedAt)}</span>
+                </Link>
+              );
+            })}
             {agentRuns.length === 0 && (
               <p className="text-[9px] text-ink-faint">{t("还没有持久化运行记录", "No persisted Run history yet")}</p>
             )}

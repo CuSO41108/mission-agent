@@ -12,6 +12,7 @@ import {
   globalShortcut,
   nativeImage,
   safeStorage,
+  session,
   shell,
   ipcMain,
 } from "electron";
@@ -21,7 +22,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import type { CopilotDraft, TaskFolder, UpsertIntegrationInput, UpsertWorkflowInput, WorkflowRule } from "../renderer/types";
+import type { CopilotDraft, TaskFolder, UpsertIntegrationInput, UpsertWorkflowInput, WorkflowRule } from "../shared/types";
 import { initDatabase, closeDatabase } from "../core/db/client";
 import { migrateDatabase, getSchemaVersion } from "../core/db/migrate";
 import { seedDatabase } from "../core/db/seed";
@@ -91,7 +92,9 @@ import { analyzeWithCopilot, draftWithCopilot } from "../core/copilot/copilotSer
 import { AgentRunRepository } from "../core/repositories/agentRunRepository";
 import { WorkflowStepRunRepository } from "../core/repositories/workflowRepository";
 import { agentRunQueue } from "../core/agent";
+import { mcpClientManager } from "../core/mcp/McpClientManager";
 import { createIntegrationSecretVault } from "./integrationSecretVault";
+import { createRuntimeBridge, type RuntimeBridge } from "./runtimeBridge";
 import {
   listFeishuTargets,
   renderIntegrationTemplate,
@@ -110,16 +113,39 @@ const PRODUCT_NAME = "Mission Console";
 const APP_ID = "com.mission-console.app";
 const DEFAULT_SHORTCUT = process.platform === "darwin" ? "Option+Space" : "Ctrl+Alt+Space";
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const BLOCKED_EXECUTABLE_EXTENSIONS = new Set([
+  ".exe",
+  ".bat",
+  ".cmd",
+  ".ps1",
+  ".vbs",
+  ".msi",
+  ".com",
+  ".scr",
+]);
 
 let mainWindow: BrowserWindow | null = null;
+
+function sendToMainWindow(channel: string, payload: unknown): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
 let tray: Tray | null = null;
 let registeredShortcut: string | null = null;
 let isQuitting = false;
 // 应用配置（启动时加载，IPC 更新时同步到内存 + 磁盘）
 let appConfig: AppConfig | null = null;
+let runtimeBridge: RuntimeBridge | null = null;
 let disposeWorkflowRuntime: (() => void) | null = null;
 let workflowTimer: ReturnType<typeof setInterval> | null = null;
 let workflowTickRunning = false;
+
+function getAgentArtifactRoot(): string {
+  return getConfig().storage.vaultDir
+    ? path.join(getConfig().storage.vaultDir, "agent-artifacts")
+    : path.join(app.getPath("userData"), "artifacts");
+}
 
 function configPath(): string {
   return path.join(app.getPath("userData"), "config.yaml");
@@ -238,6 +264,7 @@ function deleteModelProfile(profileId: string): AppConfig {
     models: { ...config.models, profiles: config.models.profiles.filter((item) => item.id !== profileId) },
   };
   persistConfig(appConfig);
+  runtimeBridge?.refreshEmbeddingProvider();
   return publicConfig(appConfig);
 }
 
@@ -249,6 +276,27 @@ app.setAppUserModelId(APP_ID);
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
+}
+
+const PROD_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: file:; connect-src 'self'";
+const DEV_CSP =
+  "default-src 'self' http://localhost:* http://127.0.0.1:*; script-src 'self' 'unsafe-inline' 'unsafe-eval' http://localhost:* http://127.0.0.1:*; style-src 'self' 'unsafe-inline' http://localhost:* http://127.0.0.1:*; img-src 'self' data: blob: file: http://localhost:* http://127.0.0.1:*; connect-src 'self' http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*";
+
+function installContentSecurityPolicy(): void {
+  const csp = process.env.ELECTRON_RENDERER_URL ? DEV_CSP : PROD_CSP;
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const responseHeaders: Record<string, string[]> = {};
+    if (details.responseHeaders) {
+      for (const [key, value] of Object.entries(details.responseHeaders)) {
+        if (key.toLowerCase() !== "content-security-policy") {
+          responseHeaders[key] = value;
+        }
+      }
+    }
+    responseHeaders["Content-Security-Policy"] = [csp];
+    callback({ responseHeaders });
+  });
 }
 
 // ============ 窗口创建 ============
@@ -263,8 +311,8 @@ function createWindow(): void {
     backgroundColor: "#0a0b0d",
     autoHideMenuBar: true,
     webPreferences: {
-      preload: path.join(__dirname, "../preload/index.mjs"),
-      sandbox: false,
+      preload: path.join(__dirname, "../preload/index.cjs"),
+      sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
     },
@@ -291,9 +339,13 @@ function createWindow(): void {
     mainWindow = null;
   });
 
-  // 外部链接用系统浏览器打开
+  // 外部链接仅允许 http/https 协议用系统浏览器打开，阻断 file:// 等危险协议
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url);
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    } else {
+      console.warn(`[security] 已拦截非 HTTP(S) 外部链接：${url}`);
+    }
     return { action: "deny" };
   });
 
@@ -335,11 +387,9 @@ function createTray(): void {
       {
         label: "立即执行心跳",
         click: () => {
-          if (mainWindow) {
-            void runTickOnce(getConfig, mainWindow).catch((err) => {
-              console.error("[scheduler] 托盘手动心跳失败：", err);
-            });
-          }
+          void runTickOnce(getConfig, () => mainWindow).catch((err) => {
+            console.error("[scheduler] 托盘手动心跳失败：", err);
+          });
         },
       },
       { type: "separator" },
@@ -472,11 +522,12 @@ function updateConfig(partial: Partial<AppConfig>): AppConfig {
   });
   appConfig = hydrateModelProfiles(merged);
   persistConfig(appConfig);
+  runtimeBridge?.refreshEmbeddingProvider();
 
   // 同步运行时状态：快捷键变了就重注册
-  // 同步运行时状态：开关变化时启动/停止固定的每小时调度器
-  if (partial.agent && mainWindow) {
-    startScheduler(getConfig, mainWindow);
+  // 同步运行时状态：开关变化时启动/停止调度器（不要求窗口处于打开状态）
+  if (partial.agent) {
+    startScheduler(getConfig, () => mainWindow);
     agentRunQueue.notifyRuntimeChanged();
   }
   if (partial.system?.trayIcon !== undefined) {
@@ -608,10 +659,16 @@ function registerIpc(): void {
   // 任务舱
   ipcMain.handle("folder:list", () => getAllFoldersWithDetails());
   ipcMain.handle("folder:get", (_e: unknown, id: string) => getFolderDetail(id));
-  ipcMain.handle("folder:create", (_e, input: Parameters<typeof createFolder>[0]) =>
-    createFolder(input),
-  );
-  ipcMain.handle("folder:delete", (_e, folderId: string) => deleteFolder(folderId));
+  ipcMain.handle("folder:create", (_e, input: Parameters<typeof createFolder>[0]) => {
+    const created = createFolder(input);
+    runtimeBridge?.startWatching(created.id);
+    return created;
+  });
+  ipcMain.handle("folder:delete", (_e, folderId: string) => {
+    const deleted = deleteFolder(folderId);
+    if (deleted) runtimeBridge?.stopWatching(folderId);
+    return deleted;
+  });
 
   // 接口适配器
   ipcMain.handle("integration:list", () => getAllIntegrations());
@@ -718,8 +775,14 @@ function registerIpc(): void {
   // folder 状态变更（归档/暂停/恢复/完成）
   ipcMain.handle(
     "folder:updateStatus",
-    (_e, folderId: string, status: string) =>
-      setFolderStatus(folderId, status as TaskFolder["status"]),
+    (_e, folderId: string, status: string) => {
+      const updated = setFolderStatus(folderId, status as TaskFolder["status"]);
+      if (updated) {
+        if (updated.status === "archived") runtimeBridge?.stopWatching(folderId);
+        else runtimeBridge?.startWatching(folderId);
+      }
+      return updated;
+    },
   );
   // todo 切换完成状态
   ipcMain.handle(
@@ -734,23 +797,31 @@ function registerIpc(): void {
     },
   );
   // 添加材料
-  ipcMain.handle("material:add", (_e, folderId: string, material: unknown) =>
-    addMaterial(folderId, material as Parameters<typeof addMaterial>[1]),
-  );
-  ipcMain.handle("material:updateNote", (_e, folderId: string, materialId: string, content: string) =>
-    updateNoteMaterial(folderId, materialId, content),
-  );
+  ipcMain.handle("material:add", (_e, folderId: string, material: unknown) => {
+    const added = addMaterial(folderId, material as Parameters<typeof addMaterial>[1]);
+    runtimeBridge?.onMaterialChanged(folderId, added.id);
+    return added;
+  });
+  ipcMain.handle("material:updateNote", (_e, folderId: string, materialId: string, content: string) => {
+    const updated = updateNoteMaterial(folderId, materialId, content);
+    runtimeBridge?.onMaterialChanged(folderId, updated.id);
+    return updated;
+  });
   ipcMain.handle(
     "todo:update",
     (_e, folderId: string, todoId: string, input: Parameters<typeof updateTodo>[2]) =>
       updateTodo(folderId, todoId, input),
   );
-  ipcMain.handle("material:renameNote", (_e, folderId: string, materialId: string, name: string) =>
-    renameNoteMaterial(folderId, materialId, name),
-  );
-  ipcMain.handle("material:delete", (_e, folderId: string, materialId: string) =>
-    deleteMaterial(folderId, materialId),
-  );
+  ipcMain.handle("material:renameNote", (_e, folderId: string, materialId: string, name: string) => {
+    const renamed = renameNoteMaterial(folderId, materialId, name);
+    runtimeBridge?.onMaterialChanged(folderId, renamed.id);
+    return renamed;
+  });
+  ipcMain.handle("material:delete", (_e, folderId: string, materialId: string) => {
+    const deleted = deleteMaterial(folderId, materialId);
+    if (deleted) runtimeBridge?.onMaterialDeleted(folderId);
+    return deleted;
+  });
   ipcMain.handle(
     "todo:updateAssignment",
     (_e, folderId: string, todoId: string, input: Parameters<typeof updateTodoAssignment>[2]) =>
@@ -801,6 +872,13 @@ function registerIpc(): void {
     if (getMaterialAvailability(material) === "missing") {
       return { ok: false, error: "源文件已在外部移动或删除；可从材料库移除此失效引用。" };
     }
+    const ext = path.extname(target).toLowerCase();
+    if (BLOCKED_EXECUTABLE_EXTENSIONS.has(ext)) {
+      return {
+        ok: false,
+        error: `出于安全限制，不允许直接执行 ${ext} 可执行文件，请使用「在文件夹中定位」查看。`,
+      };
+    }
     const error = await shell.openPath(target);
     return error ? { ok: false, error } : { ok: true };
   });
@@ -839,8 +917,7 @@ function registerIpc(): void {
   // 手动触发一次心跳
   ipcMain.handle("agent:triggerHeartbeat", async () => {
     try {
-      if (!mainWindow) throw new Error("主窗口尚未初始化");
-      const result = await runTickOnce(getConfig, mainWindow);
+      const result = await runTickOnce(getConfig, () => mainWindow);
       return {
         ok: true,
         scanned: result.scanned,
@@ -858,8 +935,7 @@ function registerIpc(): void {
   // 手动触发单个舱体的 Agent
   ipcMain.handle("agent:runOnce", async (_e, folderId: string) => {
     try {
-      if (!mainWindow) throw new Error("主窗口尚未初始化");
-      const result = await runFolderOnce(getConfig, mainWindow, folderId);
+      const result = await runFolderOnce(getConfig, () => mainWindow, folderId);
       return { ok: result.ok, summary: result.summary, error: result.error };
     } catch (err) {
       return {
@@ -945,25 +1021,31 @@ app.whenReady().then(() => {
     console.log(`[integration] 已将 ${migratedIntegrationSecrets} 个适配器的旧凭据迁入系统安全存储`);
   }
   initAppConfig();
+  installContentSecurityPolicy();
   createWindow();
   if (getConfig().system.trayIcon) createTray();
+  runtimeBridge = createRuntimeBridge({
+    ipcMain,
+    getConfig,
+    getUserDataDir: () => app.getPath("userData"),
+    getArtifactRoot: getAgentArtifactRoot,
+    sendToMainWindow,
+  });
+  runtimeBridge.startWatching();
   registerIpc();
   configureAgentRuntime(() => ({
     modelConcurrency: getConfig().agent.maxConcurrentRuns,
     modelCapacityKey: `${getConfig().deepseek.baseUrl}|${getConfig().deepseek.model}`,
-    artifactRoot: getConfig().storage.vaultDir
-      ? path.join(getConfig().storage.vaultDir, "agent-artifacts")
-      : path.join(app.getPath("userData"), "artifacts"),
+    artifactRoot: getAgentArtifactRoot(),
+    modelRouter: runtimeBridge?.modelRouter,
     notify: ({ title, body, folderId }) => {
-      if (!mainWindow?.isDestroyed()) {
-        mainWindow?.webContents.send("agent:event", {
-          type: "agent_notification",
-          title,
-          body,
-          folderId,
-          timestamp: Date.now(),
-        });
-      }
+      sendToMainWindow("agent:event", {
+        type: "agent_notification",
+        title,
+        body,
+        folderId,
+        timestamp: Date.now(),
+      });
     },
     runWorkflow: (workflowId, folderId) => runWorkflow(workflowId, {
       type: "manual",
@@ -971,54 +1053,84 @@ app.whenReady().then(() => {
       timestamp: Date.now(),
     }),
   }));
-  agentRunQueue.configure(() => ({
-    config: getConfig().deepseek,
-    options: {
-      modelConcurrency: getConfig().agent.maxConcurrentRuns,
-      modelCapacityKey: `${getConfig().deepseek.baseUrl}|${getConfig().deepseek.model}`,
-      requestTimeoutMs: DEEPSEEK_REQUEST_TIMEOUT_MS,
-      artifactRoot: getConfig().storage.vaultDir
-        ? path.join(getConfig().storage.vaultDir, "agent-artifacts")
-        : path.join(app.getPath("userData"), "artifacts"),
-      notify: ({ title, body, folderId }) => {
-        if (!mainWindow?.isDestroyed()) {
-          mainWindow.webContents.send("agent:event", {
+  agentRunQueue.configure(
+    () => ({
+      config: getConfig().deepseek,
+      options: {
+        modelConcurrency: getConfig().agent.maxConcurrentRuns,
+        modelCapacityKey: `${getConfig().deepseek.baseUrl}|${getConfig().deepseek.model}`,
+        requestTimeoutMs: DEEPSEEK_REQUEST_TIMEOUT_MS,
+        artifactRoot: getAgentArtifactRoot(),
+        // Phase 2：Agent 流式回合经 ModelRouter（熔断/降级/预算闸门/用量账本）
+        modelRouter: runtimeBridge?.modelRouter,
+        notify: ({ title, body, folderId }) => {
+          sendToMainWindow("agent:event", {
             type: "agent_notification",
             title,
             body,
             folderId,
             timestamp: Date.now(),
           });
-        }
+        },
+        runWorkflow: (workflowId, folderId) => runWorkflow(workflowId, {
+          type: "manual",
+          folderId,
+          timestamp: Date.now(),
+        }),
       },
-      runWorkflow: (workflowId, folderId) => runWorkflow(workflowId, {
-        type: "manual",
-        folderId,
-        timestamp: Date.now(),
-      }),
-    },
-  }), (run) => {
-    if (!mainWindow?.isDestroyed()) {
-      mainWindow.webContents.send("agent:event", {
+    }),
+    (run) => {
+      sendToMainWindow("agent:event", {
         type: "agent_run_changed",
         run,
         timestamp: Date.now(),
       });
-    }
-  });
+    },
+    {
+      onRuntimeEvent: (event) => runtimeBridge?.emitRuntimeEvent(event),
+      toolRegistry: runtimeBridge.toolRegistry,
+      stateRoot: runtimeBridge.stateRoot,
+    },
+  );
   const workflowModelRuntime = createWorkflowModelRuntime({
     resolveProfile: (profileId) => getConfig().models.profiles.find((profile) => profile.id === profileId) ?? null,
-    modelConcurrency: getConfig().agent.maxConcurrentRuns,
+    modelConcurrency: () => getConfig().agent.maxConcurrentRuns,
     stateRoot: path.join(app.getPath("userData"), "workflow-state"),
-    artifactRoot: getConfig().storage.vaultDir
-      ? path.join(getConfig().storage.vaultDir, "workflow-artifacts")
-      : path.join(app.getPath("userData"), "workflow-artifacts"),
+    artifactRoot: () =>
+      getConfig().storage.vaultDir
+        ? path.join(getConfig().storage.vaultDir, "workflow-artifacts")
+        : path.join(app.getPath("userData"), "workflow-artifacts"),
+    // Phase 2：Workflow Agent 节点经 ModelRouter 路由，回传真实 costUsd 写入 workflow_step_runs
+    modelRouter: runtimeBridge.modelRouter,
   });
   disposeWorkflowRuntime = registerWorkflowRuntime({
     ...workflowModelRuntime,
+    // Phase 2：DAG v2 mcp_tool 节点 → MCP Client Manager（异常收敛为 ok:false，不抛出）
+    callMcpTool: async ({ serverId, toolName, args }) => {
+      const startedAt = Date.now();
+      try {
+        const result = await mcpClientManager.callTool(serverId, toolName, args);
+        const latencyMs = Date.now() - startedAt;
+        if (!result.ok || result.isError) {
+          return { ok: false, error: result.text || `MCP 工具“${toolName}”返回错误`, latencyMs };
+        }
+        return {
+          ok: true,
+          output: result.structuredContent ?? { text: result.text, content: result.content },
+          latencyMs,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+          latencyMs: Date.now() - startedAt,
+        };
+      }
+    },
+    // Phase 2：工作流运行时事件统一走 32ms 合帧器推送给渲染层
+    emitRuntimeEvent: (event) => runtimeBridge?.emitRuntimeEvent(event),
     runAgent: async (folderId) => {
-      if (!mainWindow) return { ok: false, error: "主窗口尚未初始化" };
-      const result = await runFolderOnce(getConfig, mainWindow, folderId, "workflow");
+      const result = await runFolderOnce(getConfig, () => mainWindow, folderId, "workflow");
       return { ok: result.ok, summary: result.summary, error: result.error };
     },
     sendIntegrationMessage: async ({ node, input, idempotencyKey }) => {
@@ -1038,22 +1150,18 @@ app.whenReady().then(() => {
       };
     },
     notify: (payload) => {
-      if (!mainWindow?.isDestroyed()) {
-        mainWindow?.webContents.send("workflow:event", {
-          type: "notification",
-          ...payload,
-          timestamp: Date.now(),
-        });
-      }
+      sendToMainWindow("workflow:event", {
+        type: "notification",
+        ...payload,
+        timestamp: Date.now(),
+      });
     },
     changed: (folderIds) => {
-      if (!mainWindow?.isDestroyed()) {
-        mainWindow?.webContents.send("workflow:event", {
-          type: "changed",
-          folderIds,
-          timestamp: Date.now(),
-        });
-      }
+      sendToMainWindow("workflow:event", {
+        type: "changed",
+        folderIds,
+        timestamp: Date.now(),
+      });
     },
   });
   workflowTimer = setInterval(() => {
@@ -1061,8 +1169,8 @@ app.whenReady().then(() => {
     workflowTickRunning = true;
     void runDueScheduledWorkflows()
       .then((runs) => {
-        if (runs.length && !mainWindow?.isDestroyed()) {
-          mainWindow?.webContents.send("workflow:event", { type: "runs_completed", runs, timestamp: Date.now() });
+        if (runs.length) {
+          sendToMainWindow("workflow:event", { type: "runs_completed", runs, timestamp: Date.now() });
         }
       })
       .catch((error) => console.error("[workflow] 定时工作流执行失败：", error))
@@ -1070,10 +1178,8 @@ app.whenReady().then(() => {
   }, 60_000);
   // 注册配置中的快捷键（用户可能在设置页改过）
   registerShortcut(getConfig().system.globalShortcut || DEFAULT_SHORTCUT);
-  // 启动心跳调度器（按配置的间隔与开关）
-  if (mainWindow) {
-    startScheduler(getConfig, mainWindow);
-  }
+  // 启动心跳调度器（按配置的间隔与开关，不依赖窗口句柄存活）
+  startScheduler(getConfig, () => mainWindow);
 });
 
 // 单实例：第二个实例尝试启动时唤起窗口
@@ -1104,10 +1210,16 @@ app.on("before-quit", () => {
   disposeWorkflowRuntime = null;
   if (workflowTimer) clearInterval(workflowTimer);
   workflowTimer = null;
+  runtimeBridge?.dispose();
+  runtimeBridge = null;
   closeDatabase();
 });
 
 // 防止后台静默崩溃
 process.on("uncaughtException", (err) => {
   console.error("[uncaught]", err);
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[unhandledRejection]", reason);
 });

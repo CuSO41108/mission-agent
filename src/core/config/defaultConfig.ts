@@ -2,6 +2,16 @@
 // 对应 userData/config.yaml 的结构
 // 零 electron 依赖，纯类型 + 常量
 
+import type {
+  BudgetExceedAction,
+  BudgetPolicy,
+  ModelPricing,
+  ModelRateLimits,
+  ModelTier,
+} from "../../shared/types/runtime";
+
+export type { BudgetExceedAction, BudgetPolicy, ModelPricing, ModelRateLimits, ModelTier };
+
 /**
  * OpenAI 兼容模型 API 配置。字段名保留 deepseek 以兼容已有 config.yaml。
  * OpenAI 兼容协议，通过 openai npm 包或直接 fetch 调用
@@ -30,6 +40,16 @@ export interface ModelProfile {
   model: string;
   capabilities: ModelCapability[];
   apiKeyConfigured?: boolean;
+  /** Phase 2 路由层级：快速 / 均衡 / 推理 */
+  tier?: ModelTier;
+  /** 上下文窗口大小（tokens） */
+  contextWindow?: number;
+  /** 每百万 token 计价（USD） */
+  pricing?: ModelPricing;
+  /** 速率与并发上限 */
+  limits?: ModelRateLimits;
+  /** 熔断或限流时的有序降级 profile ID 列表 */
+  fallbackProfileIds?: string[];
 }
 
 export interface ModelsConfig {
@@ -78,6 +98,43 @@ export interface AppConfig {
   agent: AgentConfig;
   system: SystemConfig;
   storage: StorageConfig;
+  budget?: BudgetPolicy;
+}
+
+export const DEFAULT_BUDGET_POLICY: BudgetPolicy = {
+  dailyUsdCap: 5,
+  perRunUsdCap: 0.5,
+  perRunTokenCap: 120_000,
+  onExceed: "downgrade_fast",
+};
+
+const VALID_BUDGET_ACTIONS = new Set<BudgetExceedAction>([
+  "downgrade_fast",
+  "pause_hitl",
+  "abort",
+]);
+
+export function normalizeBudgetPolicy(
+  policy?: Partial<BudgetPolicy> | null,
+  fallback: BudgetPolicy = DEFAULT_BUDGET_POLICY,
+): BudgetPolicy {
+  const dailyUsdCap =
+    typeof policy?.dailyUsdCap === "number" && Number.isFinite(policy.dailyUsdCap) && policy.dailyUsdCap >= 0
+      ? policy.dailyUsdCap
+      : fallback.dailyUsdCap;
+  const perRunUsdCap =
+    typeof policy?.perRunUsdCap === "number" && Number.isFinite(policy.perRunUsdCap) && policy.perRunUsdCap >= 0
+      ? policy.perRunUsdCap
+      : fallback.perRunUsdCap;
+  const perRunTokenCap =
+    typeof policy?.perRunTokenCap === "number" && Number.isFinite(policy.perRunTokenCap) && policy.perRunTokenCap >= 1000
+      ? Math.round(policy.perRunTokenCap)
+      : fallback.perRunTokenCap;
+  const onExceed =
+    policy?.onExceed && VALID_BUDGET_ACTIONS.has(policy.onExceed)
+      ? policy.onExceed
+      : fallback.onExceed;
+  return { dailyUsdCap, perRunUsdCap, perRunTokenCap, onExceed };
 }
 
 /** 心跳默认每 60 分钟运行，允许用户在 5 分钟到 24 小时之间调整。 */
@@ -126,6 +183,14 @@ export const DEFAULT_CONFIG: AppConfig = {
       model: "deepseek-chat",
       capabilities: ["text", "structured_output"],
       apiKeyConfigured: false,
+      tier: "balanced",
+      contextWindow: 64_000,
+      pricing: {
+        inputPer1MUsd: 0.27,
+        outputPer1MUsd: 1.1,
+        cachedInputPer1MUsd: 0.07,
+      },
+      fallbackProfileIds: [],
     }],
   },
   agent: {
@@ -144,6 +209,7 @@ export const DEFAULT_CONFIG: AppConfig = {
     // 用户应该在设置页改成自己的路径
     vaultDir: "",
   },
+  budget: { ...DEFAULT_BUDGET_POLICY },
 };
 
 /**
@@ -155,6 +221,7 @@ export const DEFAULT_CONFIG: AppConfig = {
  * 用途：IPC config:set 接收 partial，merge 到当前 config 后写回
  */
 export function mergeConfig(base: AppConfig, partial: Partial<AppConfig>): AppConfig {
+  const baseBudget = normalizeBudgetPolicy(base.budget, DEFAULT_BUDGET_POLICY);
   return {
     deepseek: { ...base.deepseek, ...partial.deepseek },
     models: {
@@ -174,5 +241,6 @@ export function mergeConfig(base: AppConfig, partial: Partial<AppConfig>): AppCo
     },
     system: { ...base.system, ...partial.system },
     storage: { ...base.storage, ...partial.storage },
+    budget: normalizeBudgetPolicy(partial.budget, baseBudget),
   };
 }

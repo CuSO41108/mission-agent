@@ -36,6 +36,9 @@
       ],
       "@preload/*": [
         "./src/preload/*"
+      ],
+      "@shared/*": [
+        "./src/shared/*"
       ]
     }
   },

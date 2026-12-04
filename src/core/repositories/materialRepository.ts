@@ -1,7 +1,7 @@
 // Material Repository · 材料引用 CRUD
 
 import { getDb } from "../db/client";
-import type { Material, MaterialType } from "../../renderer/types";
+import type { Material, MaterialType } from "../../shared/types";
 import type { DbRow } from "./base";
 
 export function mapMaterial(row: DbRow): Material {

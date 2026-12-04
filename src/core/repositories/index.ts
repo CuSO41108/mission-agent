@@ -13,5 +13,38 @@ export { AgentConfigRepository, mapAgentConfig } from "./agentConfigRepository";
 export { IntegrationRepository, mapIntegration } from "./integrationRepository";
 export { WorkflowRepository, WorkflowRunRepository, mapWorkflow } from "./workflowRepository";
 export { AgentRunRepository, mapAgentRun } from "./agentRunRepository";
+export {
+  AgentRunStepRepository,
+  mapAgentRunStep,
+  type InsertAgentRunStepInput,
+  type UpdateAgentRunStepPatch,
+} from "./agentRunStepRepository";
+export {
+  ApprovalRepository,
+  mapApprovalRequest,
+  canonicalJsonStringify,
+  computeArgsHash,
+  computeFolderStateEtag,
+  type CreatePendingApprovalInput,
+  type ResolveApprovalOptions,
+} from "./approvalRepository";
+export {
+  McpServerRepository,
+  mapMcpServer,
+  type UpsertMcpServerInput,
+} from "./mcpServerRepository";
+export {
+  ContextRepository,
+  mapMaterialIndexState,
+  mapContextChunk,
+  buildSafeLexicalQueries,
+  type ReplaceChunkInput,
+  type ReplaceChunksResult,
+  type ChunkEmbeddingUpsertInput,
+  type FolderChunkEmbeddingRow,
+  type ContextChunkWithMaterial,
+  type LexicalSearchHit,
+} from "./contextRepository";
+export { UsageLedgerRepository, getLocalMidnightMs } from "./usageLedgerRepository";
 export { toBool, toNumberOrNull, parseJson } from "./base";
 export type { DbRow } from "./base";

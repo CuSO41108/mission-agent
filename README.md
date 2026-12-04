@@ -1,87 +1,160 @@
 <p align="center">
-  <h1 align="center">Mission Console · 任务指挥中心</h1>
-  <p align="center">本地优先、支持受控并行 Agent Run 的个人任务工作台</p>
+  <h1 align="center">Mission Console</h1>
+  <p align="center">本地优先的桌面端 Agent 运行时与任务工作台</p>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-555555" alt="platform">
-  <img src="https://img.shields.io/badge/Electron-42-47848F?logo=electron&logoColor=white" alt="Electron">
-  <img src="https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=white" alt="React">
-  <img src="https://img.shields.io/badge/Node-%E2%89%A5%2022.13-339933?logo=nodedotjs&logoColor=white" alt="Node">
-  <img src="https://img.shields.io/badge/SQLite-node%3Asqlite-003B57?logo=sqlite&logoColor=white" alt="SQLite">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-555555" alt="Platform">
+  <img src="https://img.shields.io/badge/Electron-42-47848F?logo=electron&logoColor=white" alt="Electron 42">
+  <img src="https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=white" alt="React 18">
+  <img src="https://img.shields.io/badge/Node-%E2%89%A5%2022.13-339933?logo=nodedotjs&logoColor=white" alt="Node >= 22.13">
+  <img src="https://img.shields.io/badge/SQLite-node%3Asqlite%20%2B%20FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite FTS5">
+  <img src="https://img.shields.io/badge/tests-87%20passed-16a34a" alt="87 Tests">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
   <a href="https://www.orcarouter.ai/ref/ref_4f30a916a92f0886a7a9"><img src="https://img.shields.io/badge/Powered_by-OrcaRouter-2563eb" alt="Powered by OrcaRouter"></a>
 </p>
 
 <p align="center">
-  <img src="./docs/screenshots/dashboard.png" alt="Mission Console 浅色生产力工作台概览" width="1000">
+  <img src="./docs/screenshots/dashboard.png" alt="Mission Console 概览" width="1000">
 </p>
 
-Mission Console 把每一类任务装进一个**任务舱（Folder）**，在同一处管理待办、材料、时间线与 Agent 配置。定时调度器只扫描处于活动状态且已启用 Agent 的任务舱；配置任意 OpenAI 兼容模型 API 后，可按设定间隔（默认每小时）或手动发起巡检。Agent Run 会先写入本地持久化队列，在并发额度与资源锁可用后自动执行；不同任务舱可受控并行（默认 2、可调 1–4），同一任务舱当前保持互斥。业务数据保存在本地 SQLite，普通应用配置保存在本地 YAML，模型 API Key 由 Electron `safeStorage` 加密保存。
+Mission Console 按**任务舱（Folder）**组织待办、本地资料、工作流和 Agent 运行记录，数据全部保存在本地 `node:sqlite`（无需编译原生模块），不要求把本地文件上传到云端。支持流式工具调用、高风险操作前的人工审批、条件分支与并行工作流、从任意步骤分叉重跑、本地混合检索、MCP 工具接入以及多模型熔断降级。
+
+---
 
 ## Features
 
-- **任务舱架构** — 每类任务一个舱，集中管理待办、材料、时间线、Agent 配置
-- **本地材料管理** — 通过系统文件选择器添加引用，可打开或移除引用，不删除磁盘原文件
-- **Agent 定时巡检与受控并行** — 默认每 60 分钟执行，支持 5–1440 分钟调整、手动触发、超时取消与运行事件推送；不同任务舱默认最多 2 个 Run 并发，可调为 1–4
-- **持久化 Run 队列与资源互斥** — Run 按 `queued → running → terminal` 流转；资源忙时持续等待并在释放后自动启动，应用重启会恢复排队项
-- **安全中断与人工重试** — 异常退出时遗留的 `running` Run 标记为 `APP_INTERRUPTED`，不会自动重放潜在副作用；可在运行控制台取消或创建有关联记录的新重试 Run
-- **类型化 Agent 待办** — 分析、生成产物、跟进提醒、材料整理、进度摘要与工作流任务分开执行；只有明确选择产物任务才写文件
-- **多种本地产物** — Markdown 为推荐默认格式，同时支持纯文本与 JSON；分析型待办不会自动生成文件或标记完成
-- **OpenAI 兼容模型** — DeepSeek 只是默认配置示例，Base URL 与模型名均可更换为其他兼容服务
-- **可执行工作流** — 支持创建、编辑、删除、启停、手动/定时/事件触发、拖拽节点、条件判断、运行记录与循环保护
-- **适配器注册表** — 可维护服务商、地址、端口与认证信息；敏感字段由 Electron `safeStorage` 加密后落库
-- **飞书消息节点（实验性）** — 支持群机器人 Webhook 与企业自建应用；仅可向完成连接测试并明确授权的目标群发送纯文本消息
-- **本地优先** — 业务数据存 `node:sqlite`，应用配置存 YAML，本地文件默认采用引用模式
+- **持久化 Agent 运行时**：SSE 流式输出与工具调用，每一步推理、工具参数和耗时都会落库；队列按任务舱互斥，支持 1–4 路并发调度与超时中止。
+- **高风险人工审批（HITL）**：工具按风险分为 T0–T3，涉及外部发送、高危写入或陌生 MCP 工具时自动挂起并释放任务舱锁，支持在审批抽屉里修改 JSON 参数、批准续跑或驳回；若在外部副作用执行中途崩溃，重启后会转入人工对账而不是盲目重发。
+- **DAG 工作流与分叉重跑**：画布支持条件分流（`router`）、并行汇聚（`join`）、审批门控（`approval_gate`）和 MCP 节点，兼容旧版线性工作流；支持对任意历史 Agent Run 或 Workflow Run 从指定步骤发起 **Fork & Replay**，未变更的上游步骤零成本复用缓存，并可开启副作用演练模式（`dryRunSideEffects`）。
+- **本地混合检索**：基于 Node.js 内置 SQLite 的 `trigram` + `unicode61` 双 FTS5 索引和本地向量相似度融合（RRF + MMR），内置纯 JS PDF 解析与文件监听，召回结果附带 `[cite:...]` 行号定位；未配置 Embedding 时自动退回纯全文检索。
+- **本地 `stdio` MCP 工具接入**：内置 MCP Server 管理面板与工具缓存，子进程只透传白名单环境变量，不泄露主进程密钥；未受信任的 Server 默认强制走审批。
+- **多模型路由与预算控制**：支持为多个 OpenAI 兼容模型（DeepSeek、Qwen、OrcaRouter 等）配置档位、单价和降级链，遇到 429/5xx 自动熔断切换；记录每次调用的延迟、Token 与费用，超预算时按策略降级、拦截或转审批。
+- **桌面端隔离与安全**：窗口开启 `sandbox: true`、`contextIsolation: true` 和 CSP，Preload 独立打包为 CJS；API Key 与飞书凭据使用 Electron `safeStorage` 加密，长输出分片读取做了 `realpath` 目录边界校验。
 
-> 飞书消息连接器现已可作为工作流节点：需先完成连接测试，并在配置向导中授权目标群。Gmail、通用 Webhook 等其他第三方连接运行时尚未接入，因此不会作为可执行工作流节点出现。
+---
 
 ## Screenshots
 
 ### 任务舱
 
 <p align="center">
-  <img src="./docs/screenshots/folders.png" alt="任务舱列表与状态筛选" width="1000">
+  <img src="./docs/screenshots/folders.png" alt="任务舱列表" width="1000">
 </p>
 
-### 集成
+### 任务舱详情与本地检索
 
 <p align="center">
-  <img src="./docs/screenshots/integrations.png" alt="适配器注册与本地配置管理" width="1000">
+  <img src="./docs/screenshots/folder-detail.png" alt="任务舱详情与混合检索" width="1000">
 </p>
+<p align="center"><sub>挂载 Markdown、源码、PDF 后自动建立本地索引，检索结果附带行号引用。</sub></p>
 
-<p align="center"><sub>飞书连接器须完成测试并授权目标群后，才可被工作流调用。</sub></p>
-
-### 工作流概览
+### Agent 控制台与步骤瀑布图
 
 <p align="center">
-  <img src="./docs/screenshots/workflow.png" alt="工作流规则视图与编排画布" width="1000">
+  <img src="./docs/screenshots/agents.png" alt="Agent 控制台与步骤瀑布图" width="1000">
 </p>
+<p align="center"><sub>查看每步推理、工具入参与出参、延迟和费用，可在任意步骤发起分叉重跑并复用上游缓存。</sub></p>
 
-<p align="center"><sub>支持本地触发器、条件和动作；飞书消息节点需关联已验证的飞书适配器。</sub></p>
-
-### 工作流详情
+### 人工审批抽屉
 
 <p align="center">
-  <img src="./docs/screenshots/workflow-detail.png" alt="工作流画布、节点配置与输入输出设置" width="1000">
+  <img src="./docs/screenshots/hitl-approval.png" alt="人工审批抽屉" width="1000">
 </p>
+<p align="center"><sub>高风险外部操作和崩溃不确定态会汇总到全局审批抽屉，支持改参批准、驳回或标记外部已完成。</sub></p>
 
-### Agent 控制台
+### 工作流列表与 DAG 画布
 
 <p align="center">
-  <img src="./docs/screenshots/agents.png" alt="Agent 状态与本地运行记录" width="1000">
+  <img src="./docs/screenshots/workflow.png" alt="工作流列表" width="1000">
 </p>
 
-<p align="center"><sub>Agent 执行结果会通过主进程事件通知渲染层重新读取 SQLite，数据库是唯一业务真相。</sub></p>
+<p align="center">
+  <img src="./docs/screenshots/workflow-detail.png" alt="DAG 工作流画布与运行检查器" width="1000">
+</p>
+<p align="center"><sub>支持条件分支、并行汇聚、节点状态/费用叠加，以及底部检查器一键单节点分叉重跑。</sub></p>
+
+### 集成与 MCP 管理
+
+<p align="center">
+  <img src="./docs/screenshots/integrations.png" alt="MCP Server 管理" width="1000">
+</p>
+<p align="center"><sub>管理本地 <code>stdio</code> MCP Server、环境变量白名单与信任级别，同时保留飞书适配器支持。</sub></p>
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Renderer["渲染进程 (React 18 · sandbox: true · CSP)"]
+    UI["Pages & Zustand Slices"]
+    HITL["HITL Approval Drawer"]
+    Trace["RunTraceWaterfall & DAG Canvas"]
+  end
+
+  Preload["Preload CJS (contextBridge)"]
+
+  subgraph Main["主进程 (Electron 42 · Node >= 22.13)"]
+    Bridge["runtimeBridge (Zod IPC · 32ms 合帧)"]
+    Scheduler["心跳调度器"]
+    Vault["safeStorage 凭据加密"]
+  end
+
+  subgraph Core["src/core (零 Electron 依赖)"]
+    AgentLoop["AgentLoop & AgentRunQueue"]
+    Workflow["DAG WorkflowEngine & Fork"]
+    Context["Hybrid Context (FTS5 + Float32 + unpdf)"]
+    Router["ModelRouter (熔断 · 降级 · 预算)"]
+    MCP["stdio MCP Client"]
+    Tools["ToolRegistry (T0-T3 + HITL)"]
+    DB[("node:sqlite (Schema v10 · WAL · FTS5)")]
+  end
+
+  LLM["OpenAI 兼容模型 API"]
+  McpProc["本地 stdio MCP 子进程"]
+  Feishu["飞书 API / Webhook"]
+
+  UI --> Preload
+  HITL --> Preload
+  Trace --> Preload
+  Preload --> Bridge
+  Bridge --> AgentLoop
+  Bridge --> Workflow
+  Bridge --> Context
+  Bridge --> Router
+  Bridge --> MCP
+  Scheduler --> AgentLoop
+  Scheduler --> Workflow
+  AgentLoop --> Tools
+  AgentLoop --> Router
+  Workflow --> Tools
+  Workflow --> Router
+  Tools --> Context
+  Tools --> MCP
+  Tools --> Feishu
+  AgentLoop --> DB
+  Workflow --> DB
+  Context --> DB
+  Router --> DB
+  Router --> LLM
+  MCP --> McpProc
+  Main --> Vault
+```
+
+- **数据层**：`node:sqlite`（Schema v10，WAL 模式），持久化任务舱、待办、材料、时间线、Agent Run 与步骤记录、资源锁、审批单、DAG 版本快照与检查点、本地检索切片与向量、MCP 缓存及用量账本。
+- **配置层**：常规配置存 `userData/config.yaml`，模型 API Key 与适配器密钥经 Electron `safeStorage` 加密存储，渲染层无法读取明文。
+
+---
 
 ## Quickstart
 
 ### 环境要求
 
-- **Node.js ≥ 22.13**（使用内置 `node:sqlite`，无需 native module）
+- **Node.js ≥ 22.13**（使用内置 `node:sqlite`，无需原生编译）
 - Windows 10/11 或 macOS 12+
 
-### 安装与启动
+### 本地开发
 
 ```bash
 git clone https://github.com/CuSO41108/mission-agent.git
@@ -90,7 +163,7 @@ npm ci
 npm run dev
 ```
 
-从源码构建并安装到当前 Node.js 的全局命令目录：
+### 构建并安装为本地命令
 
 ```bash
 npm run build
@@ -98,64 +171,61 @@ npm install -g .
 mission-console
 ```
 
-日常使用只需执行 `mission-console`。可用 `mission-console --check-update` 查看版本，或以 `mission-console --update` 下载、校验 SHA-256、安装并重新启动最新版；应用内的 **设置 → 应用更新** 提供相同功能。全局命令由当前 Node.js 的 npm 管理；如使用 nvm，请在安装应用的同一个 Node 版本下运行命令。
-
-关闭主窗口后应用会留在托盘。按 **Ctrl+Alt+Space**（macOS：Option+Space）可再次唤起，彻底退出请使用托盘菜单。
+日常使用直接执行 `mission-console`，支持 `mission-console --check-update` 与 `--update`。关闭主窗口后应用留在系统托盘，按 **Ctrl+Alt+Space**（macOS：**Option+Space**）唤起。
 
 ### 首次配置
 
-1. 托盘右键 → 打开设置
-2. **模型配置**：填写 OpenAI 兼容 API 的 Base URL、模型名与 API Key；DeepSeek 是默认示例，不是必选项
-3. **心跳调度**：调整间隔（默认 60 分钟，可设为 5–1440 分钟）→ 开启全局开关
-4. **仓库目录**：设置文件归档目录（可选，默认引用模式不复制）
-5. **飞书消息**：在“集成”中创建飞书适配器，选择群机器人 Webhook 或企业自建应用，授权目标群并完成连接测试；测试会发送一条真实消息，保存配置本身不会发送
+1. **模型与预算**：在 **设置** 中添加 OpenAI 兼容模型（DeepSeek、Qwen 或 [OrcaRouter](https://www.orcarouter.ai/ref/ref_4f30a916a92f0886a7a9)），按需配置单价、备用降级链与每日预算上限。
+2. **任务舱与材料**：新建任务舱并添加本地 Markdown、源码或 PDF 文件，后台自动建立本地索引。
+3. **MCP 与飞书**：在 **集成** 中添加本地 `stdio` MCP Server（配置环境变量白名单与信任级别），或配置并测试飞书适配器。
+4. **工作流与审批**：在 **工作流** 中编排节点与连线；触发高风险外部操作时，在侧栏或顶栏打开 **人工审批** 抽屉处理。
 
-模型 API Key 会从旧版 YAML 自动迁移至 Electron `safeStorage` 加密文件，渲染进程只能看到“已配置”状态，无法读取完整 Key。设置页留空表示保留现有 Key，只有输入新值才会覆盖。点击“测试连接”会产生一次真实 API 请求；运行 Agent 时，启用“读取”权限的任务舱上下文及任务需要的本地文本材料会发送到所配置的模型服务，请根据数据敏感度决定是否启用。
+---
 
-## Architecture
+## Verification
 
-```mermaid
-flowchart LR
-  Renderer[渲染进程 React] -->|IPC| Main[主进程 Node 22+]
-  Main --> Core[业务大脑 core]
-  Core --> SQLite[(node:sqlite)]
-  Core --> Model[OpenAI 兼容模型 API]
-  Main --> Scheduler[可配置心跳调度器]
-  Core --> Queue[持久化 Agent Run Worker]
-  Queue --> SQLite
-  Queue --> Model
-  Main --> Workflow[工作流运行时]
-  Workflow --> Feishu[飞书消息 API]
-  Main --> SafeStorage[系统安全存储]
-  Scheduler --> Core
-  SafeStorage --> Secrets[加密凭据文件]
-  Workflow --> Core
+```bash
+npm run typecheck      # TypeScript 类型检查
+npm run test           # 87 项单元与集成测试
+npm run build          # 构建 main / CJS preload / renderer
+npm run test:smoke     # Electron 42 沙箱 GUI 冒烟测试（7 条路由 + 审批抽屉）
+npm run package:check  # 校验 npm pack 产物
+npm run lint           # ESLint 检查
 ```
 
-- **四段式目录**：`src/main`（Electron 生命周期与 IPC）/ `src/preload`（contextBridge 白名单）/ `src/renderer`（React UI）/ `src/core`（业务与数据层）
-- **IPC 双通道**：`ipcMain.handle` 做 CRUD + `webContents.send` 做事件推送
-- **数据层**：`node:sqlite` 嵌入式 SQLite，11 张业务表 + `schema_version`，包含 Agent Run 与资源租约记录
-- **配置层**：普通应用配置存入 `userData/config.yaml`；模型 Key 与适配器敏感字段先经系统安全存储加密，渲染层只获取配置状态
-- **调度层**：心跳或手动操作先创建持久化 Run，Worker 按 FIFO 扫描并跳过资源冲突项；资源释放、Run 结束、配置变化或应用启动都会立即再次泵队列。Agent 与 Copilot 调用同一模型时共享并发额度
-- **适配器层**：飞书消息连接器支持群机器人 Webhook 与企业自建应用，凭据存入 Electron `safeStorage` 加密的本地文件；Gmail、通用 Webhook 等其他服务商运行时待后续实现
-- **工作流层**：独立事件总线与定时轮询驱动本地节点，支持修改任务舱状态、创建待办、运行 Agent、写时间线、应用内通知和向已授权的飞书目标群发送消息
-
-详细架构图、Schema、IPC 链路见 [TechnicalArchitecture.md](.trae/documents/TechnicalArchitecture.md)
+---
 
 ## Project Structure
 
-```
+```text
 src/
-├── main/          # 主进程：窗口/托盘/快捷键/生命周期/IPC 注册/scheduler
-├── preload/       # contextBridge 白名单 API + 类型导出
-├── renderer/      # React UI（Dashboard/Folders/Settings/...）
-└── core/          # 业务大脑（零 electron 依赖）
-    ├── db/        # node:sqlite + Schema + 迁移 + Repository
-    ├── config/    # AppConfig + YAML 读写
-    ├── services/  # 任务舱、材料、适配器等业务服务
-    ├── agent/     # 持久化 Run Worker + OpenAI 兼容客户端 + 类型化单舱 Agent 执行器
-    └── workflow/  # 工作流引擎、事件总线与心跳巡检策略
+├── shared/types/              # 跨进程共享类型与 Runtime / DAG / HITL / MCP 契约
+├── main/
+│   ├── index.ts               # 主进程生命周期、sandbox 窗口、CSP、托盘与核心 IPC
+│   ├── runtimeBridge.ts       # 运行时 IPC、Zod 校验、32ms 事件合帧、切片读取边界
+│   ├── scheduler.ts           # 心跳调度器
+│   └── integrationSecretVault.ts
+├── preload/index.ts           # CJS contextBridge 白名单 (out/preload/index.cjs)
+├── renderer/
+│   ├── pages/                 # Dashboard / Folders / FolderDetail / Agents / Workflow / Integrations / Settings
+│   ├── components/            # dashboard / folder-detail / hitl / integrations / trace / workflow / layout / ui
+│   └── store/                 # Zustand store 与 hitl / trace / context slices
+└── core/                      # 零 Electron 依赖的核心模块
+    ├── agent/                 # AgentLoop、AgentRunQueue、agentFork、modelCapacity
+    ├── context/               # chunker、pdfExtractor (unpdf)、hybridRetriever、contextPacker、fileWatcher
+    ├── mcp/                   # stdio MCP ClientManager
+    ├── models/                # ModelRouter（熔断、降级、限流、预算闸门）
+    ├── tools/                 # ToolRegistry 与 T0-T3 风险分类
+    ├── workflow/              # DAG WorkflowEngine、Fork 与租约心跳
+    ├── db/                    # node:sqlite 客户端与 Schema v10 迁移
+    ├── repositories/          # SQLite Repository 层
+    ├── config/                # AppConfig、YAML 读写与 SSE 客户端
+    ├── copilot/               # Copilot 草稿规划
+    ├── integrations/          # 飞书连接器
+    └── services/              # 任务舱、材料、工作流与适配器服务
 ```
+
+---
 
 ## License
 
@@ -163,4 +233,4 @@ MIT License © 2026 CuSO41108
 
 ---
 
-有任何问题，请提交 issue。如果觉得我们的项目还不错，欢迎 star。也欢迎 PR。
+有问题或建议欢迎提 Issue / PR，觉得有帮助的话欢迎 Star。

@@ -2,9 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { chat, type ChatContentPart, type ModelProfile } from "../config";
 import { withModelCapacity } from "../agent/modelCapacity";
+import type { ModelRouter } from "../models/modelRouter";
 import { getFolderDetail } from "../services/folderService";
 import { addMaterial } from "../services/mutationService";
-import type { Material, WorkflowDataEnvelope, WorkflowGraphNode } from "../../renderer/types";
+import type { Material, WorkflowDataEnvelope, WorkflowGraphNode } from "../../shared/types";
 
 const MAX_IMAGES_PER_REQUEST = 10;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -12,9 +13,11 @@ const MAX_INLINE_OUTPUT_BYTES = 256 * 1024;
 
 export interface WorkflowModelRuntimeOptions {
   resolveProfile: (profileId: string) => ModelProfile | null;
-  modelConcurrency: number;
+  modelConcurrency: number | (() => number);
   stateRoot: string;
-  artifactRoot: string;
+  artifactRoot: string | (() => string);
+  /** Phase 2：提供后 Agent 节点经 ModelRouter 路由并回传真实 costUsd / latencyMs。 */
+  modelRouter?: Pick<ModelRouter, "routeChat">;
 }
 
 interface AgentNodeRequest {
@@ -104,6 +107,7 @@ function parseJsonContent(content: string): unknown {
 }
 
 function retryableModelError(error: unknown): boolean {
+  if ((error as { code?: string } | null)?.code === "BUDGET_EXCEEDED") return false;
   const message = error instanceof Error ? error.message : String(error);
   if (/\b(400|401|403|404)\b/.test(message)) return false;
   return /超时|timeout|timed out|\b429\b|\b5\d\d\b|fetch|network|ECONN/i.test(message);
@@ -156,6 +160,15 @@ function externalizeLargeOutput(
 }
 
 export function createWorkflowModelRuntime(options: WorkflowModelRuntimeOptions) {
+  const resolveConcurrency = (): number =>
+    typeof options.modelConcurrency === "function"
+      ? options.modelConcurrency()
+      : options.modelConcurrency;
+  const resolveArtifactRoot = (): string =>
+    typeof options.artifactRoot === "function"
+      ? options.artifactRoot()
+      : options.artifactRoot;
+
   return {
     runAgentNode: async (request: AgentNodeRequest) => {
       const agent = request.node.config.agent;
@@ -177,38 +190,71 @@ export function createWorkflowModelRuntime(options: WorkflowModelRuntimeOptions)
         { type: "text", text: `节点输入 JSON：\n${JSON.stringify(inputData)}\n\n任务：${agent.prompt}${schemaInstruction}` },
         ...imageParts(images),
       ];
-      const { value: result, attempts } = await callModelWithRetry(agent.retryCount ?? 1, () => withModelCapacity(
+      const startedAtMs = Date.now();
+      let routedCostUsd: number | undefined;
+      let routedProfileId = profile.id;
+      const { value: result, attempts } = await callModelWithRetry(agent.retryCount ?? 1, async () => {
+        const messages = [
+          { role: "system" as const, content: agent.role },
+          { role: "user" as const, content },
+        ];
+        const chatOptions = {
+          maxTokens: agent.maxOutputTokens,
+          timeoutMs: agent.timeoutMs,
+          temperature: agent.temperature,
+        };
+        // Phase 2：配置了 ModelRouter 时经路由（预算闸门/熔断/降级/限速/用量账本），并回传真实 costUsd
+        if (options.modelRouter) {
+          const routed = await options.modelRouter.routeChat(
+            {
+              profileId: profile.id,
+              runId: request.runId,
+              runKind: "workflow",
+              stepId: request.stepId,
+              folderId: request.folderId,
+              requiredCapabilities: images.length > 0 ? ["image"] : undefined,
+            },
+            messages,
+            chatOptions,
+          );
+          routedCostUsd = routed.costUsd;
+          routedProfileId = routed.profileId;
+          return routed.result;
+        }
+        return withModelCapacity(
           `workflow-model:${profile.id}`,
-          options.modelConcurrency,
-          () => chat(profile, [
-            { role: "system", content: agent.role },
-            { role: "user", content },
-          ], {
-            maxTokens: agent.maxOutputTokens,
-            timeoutMs: agent.timeoutMs,
-            temperature: agent.temperature,
-          }),
-        ));
+          resolveConcurrency(),
+          () => chat(profile, messages, chatOptions),
+        );
+      });
+      const latencyMs = Math.max(0, Date.now() - startedAtMs);
       const data = agent.outputFormat === "json" ? parseJsonContent(result.content) : result.content;
       const output = externalizeLargeOutput({
         version: 1,
         data,
         meta: {
-          modelProfileId: profile.id,
+          modelProfileId: routedProfileId,
           model: result.model,
           usage: result.usage,
           attempts,
           sourceStepId: request.stepId,
         },
       }, options.stateRoot, request.runId, request.stepId);
-      return { ok: true, output, outputRef: output.artifacts?.at(-1)?.ref ?? null, summary: `${request.node.label} 执行完成` };
+      return {
+        ok: true,
+        output,
+        outputRef: output.artifacts?.at(-1)?.ref ?? null,
+        summary: `${request.node.label} 执行完成`,
+        ...(routedCostUsd !== undefined ? { costUsd: routedCostUsd } : {}),
+        latencyMs: result.latencyMs ?? latencyMs,
+      };
     },
 
     saveArtifact: async (request: AgentNodeRequest) => {
       if (!request.folderId) throw new Error(`保存产物节点“${request.node.label}”必须选择或继承任务舱`);
       const format = request.node.config.artifactFormat ?? "markdown";
       const extension = format === "markdown" ? "md" : format === "json" ? "json" : "txt";
-      const folderDirectory = path.join(options.artifactRoot, safeSegment(request.folderId, "folder"));
+      const folderDirectory = path.join(resolveArtifactRoot(), safeSegment(request.folderId, "folder"));
       fs.mkdirSync(folderDirectory, { recursive: true });
       const baseName = safeSegment(request.node.config.artifactName || request.node.label, "workflow-output");
       const outputPath = path.join(folderDirectory, `${baseName}-${safeSegment(request.runId, "run")}.${extension}`);

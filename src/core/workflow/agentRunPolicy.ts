@@ -1,4 +1,4 @@
-import type { AgentConfig, TaskFolder } from "../../renderer/types";
+import type { AgentConfig, TaskFolder } from "../../shared/types";
 
 export type AgentRunDenialCode =
   | "FOLDER_NOT_FOUND"

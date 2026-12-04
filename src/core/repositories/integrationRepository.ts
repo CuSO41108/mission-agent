@@ -7,7 +7,7 @@ import type {
   IntegrationSecretKey,
   IntegrationStatus,
   IntegrationType,
-} from "../../renderer/types";
+} from "../../shared/types";
 import { toNumberOrNull, type DbRow } from "./base";
 
 const SECRET_KEYS: IntegrationSecretKey[] = [

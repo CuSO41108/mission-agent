@@ -19,6 +19,7 @@ import {
   Download,
   Plus,
   Trash2,
+  ShieldAlert,
   type LucideIcon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -26,9 +27,19 @@ import { usePreferences } from "@/i18n";
 import { useMissionStore } from "@/store/useMissionStore";
 import type {
   AppConfig,
+  BudgetExceedAction,
+  BudgetPolicy,
   ModelCapability,
   ModelProfile,
+  ModelTier,
 } from "@core/config";
+
+const DEFAULT_BUDGET_DRAFT: BudgetPolicy = {
+  dailyUsdCap: 5,
+  perRunUsdCap: 0.5,
+  perRunTokenCap: 120_000,
+  onExceed: "downgrade_fast",
+};
 
 type TestStatus = "idle" | "testing" | "success" | "error";
 type UpdateStatus = "idle" | "checking" | "available" | "latest" | "error";
@@ -48,12 +59,16 @@ export default function Settings() {
   const [profileDrafts, setProfileDrafts] = useState<ModelProfile[]>([]);
   const [profileKeys, setProfileKeys] = useState<Record<string, string>>({});
   const [profileTest, setProfileTest] = useState<Record<string, { status: TestStatus; message: string }>>({});
-  // 用于模型连接测试时拿当前表单里的临时值（用户可能还没保存）
+  // 用于模型连接测试与受控草稿编辑，避免每次按键写盘 config.yaml
   const [draftApiKey, setDraftApiKey] = useState("");
   const [draftModel, setDraftModel] = useState("deepseek-chat");
+  const [draftBaseUrl, setDraftBaseUrl] = useState("https://api.deepseek.com");
+  const [draftVaultDir, setDraftVaultDir] = useState("");
   const [draftHeartbeatInterval, setDraftHeartbeatInterval] = useState(60);
   const [draftMaxConcurrentRuns, setDraftMaxConcurrentRuns] = useState(2);
   const [draftShortcut, setDraftShortcut] = useState("");
+  const [draftBudget, setDraftBudget] = useState<BudgetPolicy>(DEFAULT_BUDGET_DRAFT);
+  const [budgetSavedMessage, setBudgetSavedMessage] = useState("");
   const [saveError, setSaveError] = useState("");
   const [appVersion, setAppVersion] = useState("");
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
@@ -65,10 +80,18 @@ export default function Settings() {
       setConfigState(cfg);
       setDraftApiKey("");
       setDraftModel(cfg.deepseek.model);
+      setDraftBaseUrl(cfg.deepseek.baseUrl);
+      setDraftVaultDir(cfg.storage.vaultDir);
       setProfileDrafts(cfg.models.profiles.filter((profile) => profile.id !== "deepseek-default"));
       setDraftHeartbeatInterval(cfg.agent.heartbeatIntervalMin);
       setDraftMaxConcurrentRuns(cfg.agent.maxConcurrentRuns);
       setDraftShortcut(cfg.system.globalShortcut);
+      setDraftBudget({
+        dailyUsdCap: cfg.budget?.dailyUsdCap ?? DEFAULT_BUDGET_DRAFT.dailyUsdCap,
+        perRunUsdCap: cfg.budget?.perRunUsdCap ?? DEFAULT_BUDGET_DRAFT.perRunUsdCap,
+        perRunTokenCap: cfg.budget?.perRunTokenCap ?? DEFAULT_BUDGET_DRAFT.perRunTokenCap,
+        onExceed: cfg.budget?.onExceed ?? DEFAULT_BUDGET_DRAFT.onExceed,
+      });
       setLoading(false);
     });
     void window.missionConsole.getVersion().then(setAppVersion);
@@ -147,6 +170,34 @@ export default function Settings() {
     patchProfile(profile.id, { capabilities });
   }
 
+  function toggleFallbackProfile(profile: ModelProfile, candidateId: string) {
+    if (candidateId === profile.id) return;
+    const current = profile.fallbackProfileIds ?? [];
+    const next = current.includes(candidateId)
+      ? current.filter((item) => item !== candidateId)
+      : [...current, candidateId];
+    patchProfile(profile.id, { fallbackProfileIds: next });
+  }
+
+  async function saveBudgetPolicy() {
+    if (!config) return;
+    setBudgetSavedMessage("");
+    const sanitized: BudgetPolicy = {
+      dailyUsdCap: Math.max(0, Number.isFinite(draftBudget.dailyUsdCap) ? draftBudget.dailyUsdCap : 0),
+      perRunUsdCap: Math.max(0, Number.isFinite(draftBudget.perRunUsdCap) ? draftBudget.perRunUsdCap : 0),
+      perRunTokenCap: Math.max(
+        1000,
+        Math.round(Number.isFinite(draftBudget.perRunTokenCap) ? draftBudget.perRunTokenCap : 120_000),
+      ),
+      onExceed: draftBudget.onExceed,
+    };
+    const merged = await savePartial({ budget: sanitized });
+    if (merged?.budget) {
+      setDraftBudget({ ...merged.budget });
+      setBudgetSavedMessage(t("预算与熔断策略已保存", "Budget & circuit-breaker policy saved"));
+    }
+  }
+
   async function saveModelProfiles() {
     if (!config) return null;
     const profiles = [
@@ -207,13 +258,34 @@ export default function Settings() {
     }
   }
 
+  async function saveBaseUrlIfChanged() {
+    if (!config || draftBaseUrl === config.deepseek.baseUrl) return;
+    const merged = await savePartial({
+      deepseek: { ...config.deepseek, baseUrl: draftBaseUrl },
+    });
+    if (merged) setDraftBaseUrl(merged.deepseek.baseUrl);
+  }
+
+  async function saveVaultDir() {
+    if (!config) return;
+    const merged = await savePartial({
+      storage: { ...config.storage, vaultDir: draftVaultDir },
+    });
+    if (merged) setDraftVaultDir(merged.storage.vaultDir);
+  }
+
   // 测试 OpenAI 兼容模型连接
   async function testConnection() {
     setTestStatus("testing");
     setTestMessage("");
     // 先保存当前 draft，再触发测试（测试用的是落盘后的 config）
     const saved = await savePartial({
-      deepseek: { ...config!.deepseek, apiKey: draftApiKey, model: draftModel },
+      deepseek: {
+        ...config!.deepseek,
+        apiKey: draftApiKey,
+        model: draftModel,
+        baseUrl: draftBaseUrl,
+      },
     });
     if (!saved) {
       setTestStatus("error");
@@ -360,10 +432,9 @@ export default function Settings() {
           <Field label="Base URL">
             <input
               type="text"
-              value={config?.deepseek.baseUrl ?? ""}
-              onChange={(e) =>
-                savePartial({ deepseek: { ...config!.deepseek, baseUrl: e.target.value } })
-              }
+              value={draftBaseUrl}
+              onChange={(e) => setDraftBaseUrl(e.target.value)}
+              onBlur={() => void saveBaseUrlIfChanged()}
               placeholder="https://api.deepseek.com"
               className="input"
             />
@@ -387,6 +458,7 @@ export default function Settings() {
                     ...config!.deepseek,
                     apiKey: draftApiKey,
                     model: draftModel,
+                    baseUrl: draftBaseUrl,
                   },
                 })
               }
@@ -441,6 +513,11 @@ export default function Settings() {
                     model: "",
                     capabilities: ["text", "image", "structured_output"],
                     apiKeyConfigured: false,
+                    tier: "balanced",
+                    contextWindow: 64_000,
+                    pricing: { inputPer1MUsd: 0.5, outputPer1MUsd: 1.5 },
+                    limits: { rpm: 60, tpm: 120_000 },
+                    fallbackProfileIds: [],
                   }]);
                 }}
               >
@@ -450,8 +527,15 @@ export default function Settings() {
 
             {profileDrafts.map((profile) => {
               const testing = profileTest[profile.id];
+              const defaultProfile = config?.models.profiles.find((p) => p.id === "deepseek-default");
+              const fallbackCandidates = [
+                ...(defaultProfile ? [defaultProfile] : []),
+                ...profileDrafts,
+              ].filter((candidate) => candidate.id !== profile.id);
+              const selectedFallbacks = profile.fallbackProfileIds ?? [];
+
               return (
-                <div key={profile.id} className="border border-white/8 bg-obsidian-850/50 p-3 space-y-3">
+                <div key={profile.id} className="border border-white/8 bg-obsidian-850/50 p-3 space-y-3 rounded">
                   <div className="grid grid-cols-2 gap-2">
                     <Field label={t("配置名称", "Profile name")}>
                       <input className="input" value={profile.name} onChange={(event) => patchProfile(profile.id, { name: event.target.value })} />
@@ -479,6 +563,153 @@ export default function Settings() {
                       placeholder={profile.apiKeyConfigured ? t("已安全保存；留空表示不更换", "Saved securely; leave blank to keep it") : "sk-xxxxxxxxxxxx"}
                     />
                   </Field>
+
+                  {/* Phase 2: Routing Tier, Context Window, Pricing & Rate Limits */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1 border-t border-white/5">
+                    <Field label={t("路由层级 (Tier)", "Routing tier")}>
+                      <select
+                        className="input"
+                        value={profile.tier ?? "balanced"}
+                        onChange={(event) =>
+                          patchProfile(profile.id, { tier: event.target.value as ModelTier })
+                        }
+                      >
+                        <option value="fast">fast · 快速 / 低成本</option>
+                        <option value="balanced">balanced · 均衡</option>
+                        <option value="reasoning">reasoning · 深度推理</option>
+                      </select>
+                    </Field>
+                    <Field label={t("上下文窗口 (Tokens)", "Context window")}>
+                      <input
+                        type="number"
+                        min={1024}
+                        step={1024}
+                        className="input data-mono"
+                        value={profile.contextWindow ?? 64_000}
+                        onChange={(event) =>
+                          patchProfile(profile.id, {
+                            contextWindow: Math.max(1024, Number(event.target.value) || 0),
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field label={t("输入价格 ($/1M)", "Input ($/1M tok)")}>
+                      <input
+                        type="number"
+                        min={0}
+                        step={0.01}
+                        className="input data-mono"
+                        value={profile.pricing?.inputPer1MUsd ?? 0}
+                        onChange={(event) =>
+                          patchProfile(profile.id, {
+                            pricing: {
+                              inputPer1MUsd: Math.max(0, Number(event.target.value) || 0),
+                              outputPer1MUsd: profile.pricing?.outputPer1MUsd ?? 0,
+                              ...(profile.pricing?.cachedInputPer1MUsd !== undefined
+                                ? { cachedInputPer1MUsd: profile.pricing.cachedInputPer1MUsd }
+                                : {}),
+                            },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field label={t("输出价格 ($/1M)", "Output ($/1M tok)")}>
+                      <input
+                        type="number"
+                        min={0}
+                        step={0.01}
+                        className="input data-mono"
+                        value={profile.pricing?.outputPer1MUsd ?? 0}
+                        onChange={(event) =>
+                          patchProfile(profile.id, {
+                            pricing: {
+                              inputPer1MUsd: profile.pricing?.inputPer1MUsd ?? 0,
+                              outputPer1MUsd: Math.max(0, Number(event.target.value) || 0),
+                              ...(profile.pricing?.cachedInputPer1MUsd !== undefined
+                                ? { cachedInputPer1MUsd: profile.pricing.cachedInputPer1MUsd }
+                                : {}),
+                            },
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field label={t("限流 RPM", "Rate limit RPM")}>
+                      <input
+                        type="number"
+                        min={0}
+                        step={1}
+                        className="input data-mono"
+                        value={profile.limits?.rpm ?? ""}
+                        placeholder="60"
+                        onChange={(event) => {
+                          const raw = event.target.value;
+                          patchProfile(profile.id, {
+                            limits: {
+                              ...profile.limits,
+                              rpm: raw === "" ? undefined : Math.max(0, Number(raw) || 0),
+                            },
+                          });
+                        }}
+                      />
+                    </Field>
+                    <Field label={t("限流 TPM", "Rate limit TPM")}>
+                      <input
+                        type="number"
+                        min={0}
+                        step={1000}
+                        className="input data-mono"
+                        value={profile.limits?.tpm ?? ""}
+                        placeholder="120000"
+                        onChange={(event) => {
+                          const raw = event.target.value;
+                          patchProfile(profile.id, {
+                            limits: {
+                              ...profile.limits,
+                              tpm: raw === "" ? undefined : Math.max(0, Number(raw) || 0),
+                            },
+                          });
+                        }}
+                      />
+                    </Field>
+                  </div>
+
+                  {/* Phase 2: Ordered Fallback Profile Chain (excluding self) */}
+                  <Field label={t("熔断/限流降级链路 (fallbackProfileIds)", "Fallback profiles (ordered)")}>
+                    {fallbackCandidates.length === 0 ? (
+                      <p className="text-[10px] text-ink-faint">
+                        {t("暂无其他可选模型配置。", "No other model profiles available.")}
+                      </p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {fallbackCandidates.map((candidate) => {
+                          const orderIdx = selectedFallbacks.indexOf(candidate.id);
+                          const selected = orderIdx >= 0;
+                          return (
+                            <button
+                              key={candidate.id}
+                              type="button"
+                              onClick={() => toggleFallbackProfile(profile, candidate.id)}
+                              className={cn(
+                                "inline-flex items-center gap-1.5 px-2 py-1 rounded border text-[10px] transition-colors",
+                                selected
+                                  ? "border-phosphor-400/55 bg-phosphor-400/12 text-phosphor-500 font-medium"
+                                  : "border-white/10 text-ink-muted hover:border-phosphor-400/35",
+                              )}
+                            >
+                              {selected && (
+                                <span className="data-mono font-semibold">#{orderIdx + 1}</span>
+                              )}
+                              <span>{candidate.name}</span>
+                              <span className="text-[9px] data-mono text-ink-faint">
+                                ({candidate.tier ?? "balanced"})
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </Field>
+
                   <Field label={t("模型能力", "Capabilities")}>
                     <div className="flex flex-wrap gap-2">
                       {(["text", "image", "structured_output", "reasoning"] as ModelCapability[]).map((capability) => (
@@ -506,18 +737,149 @@ export default function Settings() {
           </div>
         </Section>
 
+        {/* Phase 2: 预算与熔断策略 */}
+        <Section
+          icon={ShieldAlert}
+          title={t("预算与熔断策略", "Budget & Circuit-Breaker Policy")}
+          desc={t(
+            "控制每日/单次 LLM 消费与 Token 上限，并配置超限自动动作（点击保存后生效）",
+            "Control daily & per-run USD/token caps and choose the automatic action on exceed",
+          )}
+          code="BUDGET"
+        >
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <Field label={t("每日消费上限 (USD)", "Daily USD cap")}>
+              <input
+                type="number"
+                min={0}
+                step={0.5}
+                className="input data-mono"
+                value={draftBudget.dailyUsdCap}
+                onChange={(e) => {
+                  setBudgetSavedMessage("");
+                  setDraftBudget((prev) => ({
+                    ...prev,
+                    dailyUsdCap: Number(e.target.value),
+                  }));
+                }}
+              />
+            </Field>
+            <Field label={t("单次 Run 消费上限 (USD)", "Per-run USD cap")}>
+              <input
+                type="number"
+                min={0}
+                step={0.1}
+                className="input data-mono"
+                value={draftBudget.perRunUsdCap}
+                onChange={(e) => {
+                  setBudgetSavedMessage("");
+                  setDraftBudget((prev) => ({
+                    ...prev,
+                    perRunUsdCap: Number(e.target.value),
+                  }));
+                }}
+              />
+            </Field>
+            <Field label={t("单次 Run Token 上限", "Per-run token cap")}>
+              <input
+                type="number"
+                min={1000}
+                step={10000}
+                className="input data-mono"
+                value={draftBudget.perRunTokenCap}
+                onChange={(e) => {
+                  setBudgetSavedMessage("");
+                  setDraftBudget((prev) => ({
+                    ...prev,
+                    perRunTokenCap: Number(e.target.value),
+                  }));
+                }}
+              />
+            </Field>
+          </div>
+
+          <Field label={t("超限处理动作 (onExceed)", "Action on budget exceed")}>
+            <select
+              className="input"
+              value={draftBudget.onExceed}
+              onChange={(e) => {
+                setBudgetSavedMessage("");
+                setDraftBudget((prev) => ({
+                  ...prev,
+                  onExceed: e.target.value as BudgetExceedAction,
+                }));
+              }}
+            >
+              <option value="downgrade_fast">
+                {t(
+                  "downgrade_fast · 自动降级到 fast 层级模型继续执行",
+                  "downgrade_fast · Automatically downgrade to fast tier model",
+                )}
+              </option>
+              <option value="pause_hitl">
+                {t(
+                  "pause_hitl · 暂停并进入 HITL 人工审批确认",
+                  "pause_hitl · Pause run and request HITL human approval",
+                )}
+              </option>
+              <option value="abort">
+                {t(
+                  "abort · 立即中止当前执行并记录 budget_blocked",
+                  "abort · Immediately abort execution as budget_blocked",
+                )}
+              </option>
+            </select>
+          </Field>
+
+          <div className="flex items-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => void saveBudgetPolicy()}
+              disabled={saving}
+              className="btn-phosphor"
+            >
+              {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              {t("保存预算策略", "Save budget policy")}
+            </button>
+            {budgetSavedMessage && (
+              <span className="flex items-center gap-1.5 text-[11px] text-jade">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {budgetSavedMessage}
+              </span>
+            )}
+          </div>
+          <p className="text-[10px] text-ink-faint leading-relaxed">
+            {t(
+              "仅在点击“保存预算策略”时写入本地 config.yaml；熔断器实时状态可在总览页查看并手动重置。",
+              "Writes to local config.yaml only when you click Save; inspect live circuit breakers and reset them on the Dashboard.",
+            )}
+          </p>
+        </Section>
+
         {/* 2. 仓库目录 */}
         <Section icon={FolderOpen} title={t("仓库目录", "Vault directory")} desc={t("归档文件存储位置", "Location for archived files")} code="FS">
           <Field label={t("路径", "Path")}>
-            <input
-              type="text"
-              value={config?.storage.vaultDir ?? ""}
-              onChange={(e) =>
-                savePartial({ storage: { ...config!.storage, vaultDir: e.target.value } })
-              }
-              placeholder="C:\Users\you\Documents\MissionVault"
-              className="input"
-            />
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={draftVaultDir}
+                onChange={(e) => setDraftVaultDir(e.target.value)}
+                onBlur={() => {
+                  if (config && draftVaultDir !== config.storage.vaultDir) {
+                    void saveVaultDir();
+                  }
+                }}
+                placeholder="C:\Users\you\Documents\MissionVault"
+                className="input flex-1"
+              />
+              <button
+                type="button"
+                onClick={() => void saveVaultDir()}
+                className="btn-ghost"
+              >
+                {t("应用", "Apply")}
+              </button>
+            </div>
           </Field>
           <p className="text-[11px] text-ink-faint">
             {t("留空则使用引用模式：只记录文件原路径，不复制。归档模式下文件会复制到此目录的子文件夹。", "Leave empty to retain source paths without copying files. Archive mode copies files into subfolders here.")}

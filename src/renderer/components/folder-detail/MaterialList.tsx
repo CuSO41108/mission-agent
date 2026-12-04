@@ -21,6 +21,7 @@ import type { Material, MaterialType } from "@/types";
 import { shortTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { usePreferences } from "@/i18n";
+import { useMissionStore } from "@/store/useMissionStore";
 
 const TYPE_META: Record<MaterialType, { icon: typeof FileText; color: string; label: string }> = {
   doc: { icon: FileText, color: "rgb(var(--phosphor-400))", label: "DOC" },
@@ -84,30 +85,42 @@ export default function MaterialList({ folderId, materials, onAdd, onRenameNote,
   const [availabilityMessage, setAvailabilityMessage] = useState("");
   const [dragActive, setDragActive] = useState(false);
   const [availability, setAvailability] = useState<Record<string, "available" | "missing">>({});
+  const rawIndexStates = useMissionStore((s) => s.indexStateByFolder[folderId]);
+  const indexStates = useMemo(() => rawIndexStates ?? [], [rawIndexStates]);
+  const indexStateByMaterialId = useMemo(
+    () => new Map(indexStates.map((item) => [item.materialId, item])),
+    [indexStates],
+  );
 
+  // Initial availability check only; live status changes arrive via onContextEvent (no 30s polling).
   useEffect(() => {
     let disposed = false;
-    const checkAvailability = () => {
-      void window.missionConsole.checkMaterialAvailability(folderId)
-        .then((items) => {
-          if (disposed) return;
-          setAvailability(Object.fromEntries(items.map((item) => [item.materialId, item.availability])));
-        })
-        .catch(() => {
-          // 可用性检查失败不妨碍材料库原有功能；下次进入时会重新检查。
-        });
-    };
-    checkAvailability();
-    const timer = window.setInterval(checkAvailability, 30_000);
+    const api = window.missionConsole;
+    if (!api?.checkMaterialAvailability) return;
+    void api
+      .checkMaterialAvailability(folderId)
+      .then((items) => {
+        if (disposed) return;
+        setAvailability(
+          Object.fromEntries(items.map((item) => [item.materialId, item.availability])),
+        );
+      })
+      .catch(() => {
+        // 可用性检查失败不妨碍材料库原有功能；下次进入时会重新检查。
+      });
     return () => {
       disposed = true;
-      window.clearInterval(timer);
     };
   }, [folderId, materials]);
 
   const missingCount = useMemo(
-    () => materials.filter((material) => availability[material.id] === "missing").length,
-    [availability, materials],
+    () =>
+      materials.filter(
+        (material) =>
+          availability[material.id] === "missing" ||
+          indexStateByMaterialId.get(material.id)?.status === "missing",
+      ).length,
+    [availability, indexStateByMaterialId, materials],
   );
 
   const reset = () => {
@@ -363,7 +376,8 @@ export default function MaterialList({ folderId, materials, onAdd, onRenameNote,
         {materials.map((m) => {
           const meta = TYPE_META[m.type];
           const Icon = meta.icon;
-          const missing = availability[m.id] === "missing";
+          const idxState = indexStateByMaterialId.get(m.id);
+          const missing = availability[m.id] === "missing" || idxState?.status === "missing";
           return (
             <div
               key={m.id}
@@ -426,6 +440,24 @@ export default function MaterialList({ folderId, materials, onAdd, onRenameNote,
                   <span className="text-[9px] data-mono text-ink-faint">
                     {shortTime(m.addedAt)}
                   </span>
+                  {idxState && idxState.status !== "missing" && (
+                    <span
+                      className={cn(
+                        "text-[8px] data-mono px-1 py-0.2 rounded",
+                        idxState.status === "ready"
+                          ? "text-jade bg-jade/10"
+                          : idxState.status === "indexing" || idxState.status === "pending"
+                            ? "text-phosphor-500 bg-phosphor-400/10"
+                            : idxState.status === "stale"
+                              ? "text-amber-500 bg-amber-500/10"
+                              : "text-coral bg-coral/10",
+                      )}
+                    >
+                      {idxState.status === "ready"
+                        ? `${idxState.chunkCount}c`
+                        : idxState.status}
+                    </span>
+                  )}
                   {missing && (
                     <span className="text-[9px] text-amber-300">
                       {t("源文件已失效", "Source missing")}

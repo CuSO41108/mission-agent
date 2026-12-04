@@ -3,7 +3,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import type { Material } from "../../renderer/types";
+import type { Material } from "../../shared/types";
 
 export type MaterialAvailability = "available" | "missing";
 

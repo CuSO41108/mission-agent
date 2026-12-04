@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Search, Bell, PanelRight } from "lucide-react";
+import { Search, Bell, PanelRight, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useMissionStore } from "@/store/useMissionStore";
 import { clockTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -21,6 +21,10 @@ export default function Topbar({ title, breadcrumb = [], onToggleCopilot }: Topb
   const setCommandPaletteOpen = useMissionStore((s) => s.setCommandPaletteOpen);
   const setNotificationPanelOpen = useMissionStore((s) => s.setNotificationPanelOpen);
   const notificationPanelOpen = useMissionStore((s) => s.notificationPanelOpen);
+  const pendingApprovalCount = useMissionStore((s) => s.pendingApprovals.length);
+  const approvalDrawerOpen = useMissionStore((s) => s.approvalDrawerOpen);
+  const openApprovalDrawer = useMissionStore((s) => s.openApprovalDrawer);
+  const closeApprovalDrawer = useMissionStore((s) => s.closeApprovalDrawer);
 
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
@@ -83,6 +87,32 @@ export default function Topbar({ title, breadcrumb = [], onToggleCopilot }: Topb
             {t("北京时间", "Beijing time")}
           </span>
         </div>
+
+        <button
+          type="button"
+          onClick={() => (approvalDrawerOpen ? closeApprovalDrawer() : openApprovalDrawer())}
+          className={cn(
+            "relative h-8 flex items-center justify-center gap-1.5 border rounded transition-colors",
+            pendingApprovalCount > 0
+              ? "px-2.5 border-amber-500/50 bg-amber-500/12 text-amber-500 hover:bg-amber-500/20"
+              : approvalDrawerOpen
+                ? "w-8 border-phosphor-400/30 text-phosphor-500 bg-phosphor-400/10"
+                : "w-8 border-obsidian-700 bg-obsidian-800 text-ink-muted hover:text-ink hover:bg-obsidian-850",
+          )}
+          title={t("人工审批队列 (HITL)", "HITL Approvals")}
+        >
+          {pendingApprovalCount > 0 ? (
+            <>
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse-dot" />
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+              <span className="text-[11px] data-mono font-semibold">
+                {pendingApprovalCount}
+              </span>
+            </>
+          ) : (
+            <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.5} />
+          )}
+        </button>
 
         <button
           onClick={() => setNotificationPanelOpen(!notificationPanelOpen)}

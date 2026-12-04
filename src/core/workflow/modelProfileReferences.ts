@@ -1,4 +1,4 @@
-import type { WorkflowRule } from "../../renderer/types";
+import type { WorkflowRule } from "../../shared/types";
 
 /** 返回仍引用指定模型配置的工作流名称；同一工作流只报告一次。 */
 export function findWorkflowModelProfileReferences(

@@ -15,6 +15,7 @@ import PriorityBadge from "@/components/ui/PriorityBadge";
 import StatusDot from "@/components/ui/StatusDot";
 import TodoList from "@/components/folder-detail/TodoList";
 import MaterialList from "@/components/folder-detail/MaterialList";
+import ContextIndexPanel from "@/components/folder-detail/ContextIndexPanel";
 import TimelineView from "@/components/folder-detail/TimelineView";
 import AgentControlPanel from "@/components/folder-detail/AgentControlPanel";
 import FolderNotes from "@/components/folder-detail/FolderNotes";
@@ -225,8 +226,9 @@ export default function FolderDetail() {
             />
           </div>
 
-          {/* 中：材料 + 笔记 */}
+          {/* 中：上下文索引搜索 + 材料 + 笔记 */}
           <div className="col-span-12 lg:col-span-5 flex flex-col gap-4 h-full min-h-0">
+            <ContextIndexPanel folderId={folder.id} materialCount={folder.materials.length} />
             <div className="panel flex-1 min-h-0 overflow-hidden flex flex-col">
               <MaterialList
                 folderId={folder.id}
