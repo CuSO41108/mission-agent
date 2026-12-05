@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { closeDatabase, initDatabase } from "../src/core/db/client";
 import { migrateDatabase } from "../src/core/db/migrate";
-import { createFolder } from "../src/core/services/mutationService";
+import { createFolder, createTodo } from "../src/core/services/mutationService";
 import { ApprovalRepository } from "../src/core/repositories/approvalRepository";
 import { AgentRunRepository } from "../src/core/repositories/agentRunRepository";
 import { AgentRunStepRepository } from "../src/core/repositories/agentRunStepRepository";
+import { McpServerRepository } from "../src/core/repositories/mcpServerRepository";
+import { McpClientManager } from "../src/core/mcp/McpClientManager";
+import { createDefaultToolRegistry } from "../src/core/tools/ToolRegistry";
 import {
   FencingLeaseLostError,
   WorkflowCheckpointRepository,
@@ -1094,6 +1097,361 @@ test("run_agent resumes its persisted child and advances the downstream step onc
     assert.equal(children.size, 1);
     assert.equal(notified, 1);
     assert.equal(WorkflowRunRepository.findById(parent.id)?.status, "success");
+  } finally {
+    dispose();
+    closeDatabase();
+  }
+});
+
+test("DAG mcp_tool 节点统一接入 ToolRegistry：T0 自动放行、未信任/T2-T3 强制审批并校验 editedArgs", async () => {
+  initDatabase({ dbPath: ":memory:" });
+  migrateDatabase();
+  const invokedCalls: Array<{ serverId: string; name: string; args?: Record<string, unknown> }> = [];
+
+  const mcpManager = new McpClientManager({
+    transportFactory: (server) => ({
+      client: {
+        connect: async () => undefined,
+        close: async () => undefined,
+        listTools: async () => ({
+          tools:
+            server.slug === "untrusted_ops"
+              ? [
+                  {
+                    name: "write_ticket",
+                    description: "创建外部工单",
+                    inputSchema: {
+                      type: "object",
+                      properties: {
+                        issueId: { type: "string" },
+                        priority: { type: "string" },
+                      },
+                      required: ["issueId", "priority"],
+                      additionalProperties: false,
+                    },
+                    annotations: { readOnlyHint: false },
+                  },
+                ]
+              : [
+                  {
+                    name: "read_status",
+                    description: "只读状态查询",
+                    inputSchema: {
+                      type: "object",
+                      properties: { id: { type: "string" } },
+                      required: ["id"],
+                      additionalProperties: false,
+                    },
+                    annotations: { readOnlyHint: true },
+                  },
+                  {
+                    name: "purge_all",
+                    description: "破坏性清理",
+                    inputSchema: {
+                      type: "object",
+                      properties: { target: { type: "string" } },
+                      required: ["target"],
+                      additionalProperties: false,
+                    },
+                    annotations: { destructiveHint: true },
+                  },
+                ],
+        }),
+        callTool: async ({ name, arguments: args }) => {
+          invokedCalls.push({ serverId: server.id, name, args });
+          return {
+            content: [{ type: "text", text: JSON.stringify({ executed: name, args }) }],
+            structuredContent: { executed: name, args },
+          };
+        },
+      },
+      transport: {
+        close: async () => undefined,
+      },
+    }),
+  });
+
+  const untrustedServer = McpServerRepository.upsert({
+    name: "Untrusted Ops",
+    slug: "untrusted_ops",
+    transport: "stdio",
+    command: "node",
+    args: ["mock.js"],
+    enabled: true,
+    trustLevel: "untrusted",
+  });
+  const trustedServer = McpServerRepository.upsert({
+    name: "Trusted Ops",
+    slug: "trusted_ops",
+    transport: "stdio",
+    command: "node",
+    args: ["mock.js"],
+    enabled: true,
+    trustLevel: "trusted",
+  });
+
+  await mcpManager.discoverTools(untrustedServer.id);
+  await mcpManager.discoverTools(trustedServer.id);
+
+  const toolRegistry = createDefaultToolRegistry({ mcpManager });
+  const dispose = registerWorkflowRuntime({
+    runAgent: async () => ({ ok: true }),
+    toolRegistry,
+    notify: () => undefined,
+    changed: () => undefined,
+  });
+
+  try {
+    // 1. 同一流程串联：Trusted T0（自动通过） -> Untrusted T2（必须暂停审批，支持改参） -> Trusted destructive T3（必须暂停审批）
+    const graph: WorkflowGraph = {
+      schemaVersion: 2,
+      nodes: [
+        { id: "trigger", type: "trigger", label: "触发", x: 0, y: 0, config: {} },
+        {
+          id: "read_step",
+          type: "mcp_tool",
+          label: "查询状态",
+          x: 160,
+          y: 0,
+          config: {
+            mcpTool: {
+              serverId: trustedServer.id,
+              toolName: "read_status",
+              argsTemplate: { id: "ITEM-1" },
+            },
+          },
+        },
+        {
+          id: "write_step",
+          type: "mcp_tool",
+          label: "写外部工单",
+          x: 340,
+          y: 0,
+          config: {
+            mcpTool: {
+              serverId: untrustedServer.id,
+              toolName: "write_ticket",
+              argsTemplate: { issueId: "ISS-1", priority: "P2" },
+            },
+          },
+        },
+        {
+          id: "purge_step",
+          type: "mcp_tool",
+          label: "破坏性清理",
+          x: 520,
+          y: 0,
+          config: {
+            mcpTool: {
+              serverId: trustedServer.id,
+              toolName: "purge_all",
+              argsTemplate: { target: "staging" },
+            },
+          },
+        },
+      ],
+      edges: [
+        { id: "e1", sourceNodeId: "trigger", sourcePort: "output", targetNodeId: "read_step", targetPort: "input" },
+        { id: "e2", sourceNodeId: "read_step", sourcePort: "output", targetNodeId: "write_step", targetPort: "input" },
+        { id: "e3", sourceNodeId: "write_step", sourcePort: "output", targetNodeId: "purge_step", targetPort: "input" },
+      ],
+    };
+
+    const wf = insertWorkflowWithGraph("wf-mcp-policy", "MCP 统一风控策略", graph);
+    const paused1 = await runWorkflow(wf.id, { type: "manual", folderId: null, timestamp: Date.now() });
+
+    assert.equal(paused1.status, "interrupted");
+    assert.equal(invokedCalls.length, 1, "Trusted T0 应自动执行，未信任 T2 必须在调用前拦截");
+    assert.equal(invokedCalls[0].name, "read_status");
+
+    const pending1 = ApprovalRepository.listPending();
+    assert.equal(pending1.length, 1);
+    assert.equal(pending1[0].stepId, "write_step");
+    assert.equal(pending1[0].riskTier, "T2");
+    assert.equal(pending1[0].reasonCode, "PRE_EXEC_SIDE_EFFECT");
+    assert.deepEqual(JSON.parse(pending1[0].proposedArgsJson), { issueId: "ISS-1", priority: "P2" });
+
+    // 修改后的参数不符合 MCP JSON Schema 必须被拒绝
+    const badEdit = await resolveWorkflowApproval(pending1[0].id, {
+      action: "approve",
+      editedArgs: { issueId: 123 as unknown as string, priority: "P0" },
+    });
+    assert.equal(badEdit.ok, false);
+    if (!badEdit.ok) {
+      assert.equal(badEdit.errorCode, "INVALID_EDITED_ARGS");
+    }
+    assert.equal(invokedCalls.length, 1, "非法 editedArgs 不应触发工具执行");
+
+    // 传入合法 editedArgs 批准后，应使用改后参数执行 write_step，并在 T3 purge_step 再次暂停
+    const okEdit = await resolveWorkflowApproval(pending1[0].id, {
+      action: "approve",
+      editedArgs: { issueId: "ISS-99", priority: "P0" },
+    });
+    assert.equal(okEdit.ok, true);
+    if (okEdit.ok) {
+      assert.equal(okEdit.workflowRun?.status, "interrupted");
+    }
+    assert.equal(invokedCalls.length, 2);
+    assert.equal(invokedCalls[1].name, "write_ticket");
+    assert.deepEqual(invokedCalls[1].args, { issueId: "ISS-99", priority: "P0" });
+
+    // T3 destructive 工具必须在执行前暂停审批
+    const pending2 = ApprovalRepository.listPending();
+    assert.equal(pending2.length, 1);
+    assert.equal(pending2[0].stepId, "purge_step");
+    assert.equal(pending2[0].riskTier, "T3");
+    assert.equal(pending2[0].reasonCode, "PRE_EXEC_SIDE_EFFECT");
+
+    const okT3 = await resolveWorkflowApproval(pending2[0].id, { action: "approve" });
+    assert.equal(okT3.ok, true);
+    if (okT3.ok) {
+      assert.equal(okT3.workflowRun?.status, "success");
+    }
+    assert.equal(invokedCalls.length, 3);
+    assert.equal(invokedCalls[2].name, "purge_all");
+
+    // 2. 参数模板本身违反 JSON Schema 时应直接报错，不应产生无效审批单
+    const invalidWf = insertWorkflowWithGraph("wf-mcp-bad-args", "MCP 非法参数拦截", {
+      schemaVersion: 2,
+      nodes: [
+        { id: "trigger", type: "trigger", label: "触发", x: 0, y: 0, config: {} },
+        {
+          id: "bad_write",
+          type: "mcp_tool",
+          label: "缺必填项",
+          x: 200,
+          y: 0,
+          config: {
+            mcpTool: {
+              serverId: untrustedServer.id,
+              toolName: "write_ticket",
+              argsTemplate: { issueId: "ISS-ONLY" },
+            },
+          },
+        },
+      ],
+      edges: [
+        { id: "e1", sourceNodeId: "trigger", sourcePort: "output", targetNodeId: "bad_write", targetPort: "input" },
+      ],
+    });
+    const badRun = await runWorkflow(invalidWf.id, { type: "manual", folderId: null, timestamp: Date.now() });
+    assert.equal(badRun.status, "failed");
+    assert.match(badRun.message, /参数校验失败/);
+    assert.equal(ApprovalRepository.listPending().length, 0);
+  } finally {
+    await mcpManager.disposeAll();
+    dispose();
+    closeDatabase();
+  }
+});
+
+test("跨任务舱工作流审批 ETag 绑定节点目标舱：不受触发舱无关变更误报，且能捕获目标舱真实漂移", async () => {
+  initDatabase({ dbPath: ":memory:" });
+  migrateDatabase();
+  let notifyCount = 0;
+  const dispose = registerWorkflowRuntime({
+    runAgent: async () => ({ ok: true }),
+    notify: () => {
+      notifyCount += 1;
+    },
+    changed: () => undefined,
+  });
+
+  try {
+    const folderA = createFolder({
+      name: "触发任务舱 A",
+      category: "ops",
+      priority: "medium",
+      deadline: null,
+      agentEnabled: false,
+    });
+    const folderB = createFolder({
+      name: "目标任务舱 B",
+      category: "ops",
+      priority: "high",
+      deadline: null,
+      agentEnabled: false,
+    });
+
+    const graph: WorkflowGraph = {
+      schemaVersion: 2,
+      nodes: [
+        { id: "trigger", type: "trigger", label: "触发", x: 0, y: 0, config: { folderId: folderA.id } },
+        {
+          id: "gate_b",
+          type: "approval_gate",
+          label: "目标舱 B 审批门",
+          x: 200,
+          y: 0,
+          config: {
+            folderId: folderB.id,
+            approvalGate: { title: "审批目标舱 B 动作", riskTier: "T2" },
+          },
+        },
+        {
+          id: "after_notify",
+          type: "notify",
+          label: "完成通知",
+          x: 400,
+          y: 0,
+          config: { message: "done" },
+        },
+      ],
+      edges: [
+        { id: "e1", sourceNodeId: "trigger", sourcePort: "output", targetNodeId: "gate_b", targetPort: "input" },
+        { id: "e2", sourceNodeId: "gate_b", sourcePort: "output", targetNodeId: "after_notify", targetPort: "input" },
+      ],
+    };
+
+    const wf = insertWorkflowWithGraph("wf-cross-folder-etag", "跨舱 ETag 校验", graph, folderA.id);
+
+    // 场景 1：触发舱 A 发生变更，但节点目标舱 B 未变 -> 不应误报 APPROVAL_STATE_DRIFT
+    const run1 = await runWorkflow(wf.id, { type: "manual", folderId: folderA.id, timestamp: Date.now() });
+    assert.equal(run1.status, "interrupted");
+    const apr1 = ApprovalRepository.listPending()[0];
+    assert.ok(apr1);
+
+    createTodo(folderA.id, { title: "A 舱无关变更", dueDate: null, assignee: "human" }, "human");
+    const res1 = await resolveWorkflowApproval(apr1.id, { action: "approve" });
+    assert.equal(res1.ok, true, "触发舱 A 变更不应阻塞目标舱 B 的审批");
+    if (res1.ok) {
+      assert.equal(res1.workflowRun?.status, "success");
+    }
+    assert.equal(notifyCount, 1);
+
+    // 场景 2：目标舱 B 发生真实变更 -> 必须返回 APPROVAL_STATE_DRIFT，强制覆盖后才能续跑
+    const run2 = await runWorkflow(wf.id, { type: "manual", folderId: folderA.id, timestamp: Date.now() });
+    assert.equal(run2.status, "interrupted");
+    const apr2 = ApprovalRepository.listPending()[0];
+    assert.ok(apr2);
+
+    createTodo(folderB.id, { title: "B 舱状态漂移", dueDate: null, assignee: "human" }, "human");
+    const driftRes = await resolveWorkflowApproval(apr2.id, { action: "approve" });
+    assert.equal(driftRes.ok, false);
+    if (!driftRes.ok) {
+      assert.equal(driftRes.errorCode, "APPROVAL_STATE_DRIFT");
+    }
+    assert.equal(notifyCount, 1);
+
+    const forceRes = await resolveWorkflowApproval(apr2.id, { action: "approve", forceOverrideEtag: true });
+    assert.equal(forceRes.ok, true);
+    if (forceRes.ok) {
+      assert.equal(forceRes.workflowRun?.status, "success");
+    }
+    assert.equal(notifyCount, 2);
+
+    // 场景 3：无绑定运行（event.folderId = null）但节点绑定目标舱 B -> 目标舱 B 漂移仍必须被检测到
+    const run3 = await runWorkflow(wf.id, { type: "manual", folderId: null, timestamp: Date.now() });
+    assert.equal(run3.status, "interrupted");
+    const apr3 = ApprovalRepository.listPending()[0];
+    assert.ok(apr3);
+
+    createTodo(folderB.id, { title: "无绑定运行下的 B 舱漂移", dueDate: null, assignee: "human" }, "human");
+    const driftRes3 = await resolveWorkflowApproval(apr3.id, { action: "approve" });
+    assert.equal(driftRes3.ok, false);
+    if (!driftRes3.ok) {
+      assert.equal(driftRes3.errorCode, "APPROVAL_STATE_DRIFT");
+    }
   } finally {
     dispose();
     closeDatabase();
