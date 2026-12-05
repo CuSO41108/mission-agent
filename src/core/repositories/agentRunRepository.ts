@@ -93,7 +93,9 @@ export const AgentRunRepository = {
     const todoId = input.todoId ?? null;
     db.exec("BEGIN IMMEDIATE;");
     try {
-      const existing = activeRunForTarget(input.folderId, todoId);
+      const existing = input.workflowStepRunId
+        ? this.getById(input.workflowStepRunId)
+        : activeRunForTarget(input.folderId, todoId);
       if (existing) {
         db.exec("COMMIT;");
         return { run: existing, created: false };
@@ -101,7 +103,7 @@ export const AgentRunRepository = {
 
       const now = Date.now();
       const run: AgentRunRecord = {
-        id: `ar-${now}-${Math.random().toString(36).slice(2, 8)}`,
+        id: input.workflowStepRunId ?? `ar-${now}-${Math.random().toString(36).slice(2, 8)}`,
         folderId: input.folderId,
         todoId,
         source: input.source,
@@ -441,6 +443,11 @@ export const AgentRunRepository = {
         WHERE id = ? AND status IN ('running', 'waiting_approval')
       `).run(status, Date.now(), result.summary, result.error, result.errorCode, id);
       db.prepare("DELETE FROM agent_resource_locks WHERE run_id = ?;").run(id);
+      if (status === "cancelled") {
+        db.prepare(`UPDATE approval_requests SET status='expired', decided_at=?, decision_note=?
+          WHERE source_type='agent_run' AND run_id=? AND status='pending'`)
+          .run(Date.now(), result.summary, id);
+      }
       db.exec("COMMIT;");
     } catch (error) {
       db.exec("ROLLBACK;");

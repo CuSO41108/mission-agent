@@ -135,6 +135,7 @@ export interface AgentRunRecord {
 }
 
 export interface EnqueueAgentRunInput {
+  workflowStepRunId?: string;
   folderId: string;
   todoId?: string | null;
   source: AgentRunSource;

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { closeDatabase, initDatabase } from "../src/core/db/client";
+import { closeDatabase, getDb, initDatabase } from "../src/core/db/client";
 import { migrateDatabase } from "../src/core/db/migrate";
 import {
   chatStream,
@@ -609,6 +609,16 @@ test("HITL T2 审批全链路：暂停释放锁 -> 状态漂移触发 APPROVAL_S
     assert.equal(ApprovalRepository.getById(pending[0].id)?.status, "pending");
 
     // 4. 用户复核后使用 forceOverrideEtag + editedArgs 批准并恢复执行
+    getDb().exec(`CREATE TEMP TRIGGER fail_resume BEFORE UPDATE OF status ON agent_runs
+      WHEN NEW.status = 'queued' BEGIN SELECT RAISE(ABORT, 'injected resume failure'); END;`);
+    const rolledBack = await queue.resolveApproval(pending[0].id, {
+      action: "approve", forceOverrideEtag: true,
+    });
+    assert.equal(rolledBack.ok, false);
+    assert.equal(ApprovalRepository.getById(pending[0].id)?.status, "pending");
+    assert.equal(AgentRunRepository.getById(run.id)?.status, "waiting_approval");
+    getDb().exec("DROP TRIGGER fail_resume");
+
     const approvedResult = await queue.resolveApproval(pending[0].id, {
       action: "approve",
       forceOverrideEtag: true,

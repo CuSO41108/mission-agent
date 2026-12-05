@@ -25,6 +25,7 @@ import {
   registerWorkflowRuntime,
   resolveWorkflowApproval,
   resumeWorkflowRun,
+  resumeCompletedAgentParents,
   runWorkflow,
 } from "../src/core/workflow/WorkflowEngine";
 import { extractForkCheckpoint, forkAgentRun } from "../src/core/agent/agentFork";
@@ -1047,6 +1048,52 @@ test("运行中租约被抢占时，WorkflowEngine 抛出 FencingLeaseLostError 
     assert.equal(cp?.leaseOwner, "takeover-worker");
     assert.equal(cp?.leaseEpoch, 2);
     assert.notEqual(WorkflowStepRunRepository.find(capturedRunId, "slow_step")?.status, "succeeded");
+  } finally {
+    dispose();
+    closeDatabase();
+  }
+});
+
+test("run_agent resumes its persisted child and advances the downstream step once", async () => {
+  initDatabase({ dbPath: ":memory:" });
+  migrateDatabase();
+  let notified = 0;
+  const children = new Set<string>();
+  const dispose = registerWorkflowRuntime({
+    runAgent: async (folderId, childId) => {
+      const { run, created } = AgentRunRepository.enqueue({ folderId, source: "workflow", workflowStepRunId: childId });
+      children.add(run.id);
+      if (created) {
+        AgentRunRepository.claimNext();
+        AgentRunRepository.pauseForApproval(run.id, 0);
+      }
+      return { ok: run.status === "succeeded", pausedForApproval: run.status !== "succeeded" };
+    },
+    notify: () => { notified++; }, changed: () => {},
+  });
+  try {
+    const folder = createFolder({ name: "子任务审批", category: "ops", priority: "high", deadline: null, agentEnabled: true });
+    const wf = insertWorkflowWithGraph("child-test", "等待子任务", {
+      schemaVersion: 2,
+      nodes: [
+        { id: "trigger", type: "trigger", label: "启动", x: 0, y: 0, config: {} },
+        { id: "agent", type: "run_agent", label: "执行", x: 100, y: 0, config: { folderId: folder.id } },
+        { id: "notify", type: "notify", label: "完成", x: 200, y: 0, config: { message: "ok" } },
+      ],
+      edges: [
+        { id: "1", sourceNodeId: "trigger", sourcePort: "output", targetNodeId: "agent", targetPort: "input" },
+        { id: "2", sourceNodeId: "agent", sourcePort: "output", targetNodeId: "notify", targetPort: "input" },
+      ],
+    }, folder.id);
+    const parent = await runWorkflow(wf.id, { type: "manual", folderId: folder.id, timestamp: Date.now() });
+    assert.equal(parent.status, "interrupted");
+    assert.equal(notified, 0);
+    AgentRunRepository.finish([...children][0], "succeeded", { summary: "ok", error: null, errorCode: null });
+    await resumeCompletedAgentParents();
+    await resumeCompletedAgentParents();
+    assert.equal(children.size, 1);
+    assert.equal(notified, 1);
+    assert.equal(WorkflowRunRepository.findById(parent.id)?.status, "success");
   } finally {
     dispose();
     closeDatabase();

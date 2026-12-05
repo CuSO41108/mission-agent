@@ -54,6 +54,7 @@ export interface CreatePendingApprovalInput {
 }
 
 export interface ResolveApprovalOptions {
+  applyDecision?: (approval: ApprovalRequestRecord) => void;
   validateEditedArgs?: (
     toolName: string,
     editedArgs: Record<string, unknown>,
@@ -410,6 +411,7 @@ export const ApprovalRepository = {
       const freshRow = db
         .prepare("SELECT * FROM approval_requests WHERE id = ?;")
         .get(approvalId) as ApprovalRequestRow;
+      options?.applyDecision?.(mapApprovalRequest(freshRow));
       db.exec("COMMIT;");
       return {
         ok: true,

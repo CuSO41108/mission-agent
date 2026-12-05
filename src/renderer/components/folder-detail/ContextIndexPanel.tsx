@@ -95,6 +95,7 @@ export default function ContextIndexPanel({ folderId, materialCount }: ContextIn
   const handleReindex = async () => {
     setReindexNotice(null);
     const result = await reindexFolder(folderId);
+    if (!result) return;
     setReindexNotice(
       t(
         `重建完成：已索引 ${result.indexed} 份，失败 ${result.failed} 份`,

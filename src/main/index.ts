@@ -3,6 +3,7 @@
  * 负责：窗口/托盘/全局快捷键/生命周期/IPC 注册
  * 业务逻辑全部下沉到 src/core/
  */
+import { recoverDecidedAgentApprovals } from "../core/agent/AgentRunQueue";
 import {
   app,
   BrowserWindow,
@@ -85,6 +86,7 @@ import {
   findWorkflowModelProfileReferences,
   registerWorkflowRuntime,
   resumeWorkflowRun,
+  resumeCompletedAgentParents,
   runDueScheduledWorkflows,
   runWorkflow,
 } from "../core/workflow";
@@ -987,6 +989,7 @@ function initAppDatabase(): void {
   try {
     initDatabase({ dbPath });
     migrateDatabase();
+    recoverDecidedAgentApprovals();
     const interruptedRuns = AgentRunRepository.recoverInterruptedRuns();
     if (interruptedRuns > 0) {
       console.warn(`[agent-run] 已将 ${interruptedRuns} 个异常中断的 Run 标记为取消`);
@@ -1080,6 +1083,9 @@ app.whenReady().then(() => {
       },
     }),
     (run) => {
+      if (run.id.startsWith("workflow-agent:") && !["queued", "running", "waiting_approval"].includes(run.status)) {
+        setImmediate(resumeAgentParents);
+      }
       sendToMainWindow("agent:event", {
         type: "agent_run_changed",
         run,
@@ -1129,10 +1135,9 @@ app.whenReady().then(() => {
     },
     // Phase 2：工作流运行时事件统一走 32ms 合帧器推送给渲染层
     emitRuntimeEvent: (event) => runtimeBridge?.emitRuntimeEvent(event),
-    runAgent: async (folderId) => {
-      const result = await runFolderOnce(getConfig, () => mainWindow, folderId, "workflow");
-      return { ok: result.ok, summary: result.summary, error: result.error };
-    },
+    runAgent: (folderId, childRunId) => agentRunQueue.enqueueAndWait({
+      folderId, source: "workflow", workflowStepRunId: childRunId,
+    }),
     sendIntegrationMessage: async ({ node, input, idempotencyKey }) => {
       const integrationId = node.config.integrationId?.trim();
       const targetId = node.config.integrationTargetId?.trim();
@@ -1164,7 +1169,12 @@ app.whenReady().then(() => {
       });
     },
   });
+  function resumeAgentParents(): void {
+    void resumeCompletedAgentParents().catch(error => console.error("[workflow] 恢复 Agent 父节点失败", error));
+  }
+  resumeAgentParents();
   workflowTimer = setInterval(() => {
+    resumeAgentParents();
     if (workflowTickRunning) return;
     workflowTickRunning = true;
     void runDueScheduledWorkflows()

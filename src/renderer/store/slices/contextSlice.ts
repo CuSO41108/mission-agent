@@ -21,7 +21,7 @@ export interface ContextSlice {
   contextErrorByFolder: Record<string, string | null>;
 
   loadFolderIndexState: (folderId: string) => Promise<MaterialIndexStateRecord[]>;
-  reindexFolder: (folderId: string) => Promise<{ indexed: number; failed: number }>;
+  reindexFolder: (folderId: string) => Promise<{ indexed: number; failed: number } | null>;
   searchFolderContext: (
     folderId: string,
     query: string,
@@ -63,7 +63,12 @@ export const createContextSlice: StateCreator<ContextSlice, [], [], ContextSlice
 
   reindexFolder: async (folderId) => {
     const api = getBridge();
-    if (!api?.reindexFolder) return { indexed: 0, failed: 0 };
+    if (!api?.reindexFolder) {
+      set((state) => ({
+        contextErrorByFolder: { ...state.contextErrorByFolder, [folderId]: "索引服务不可用" },
+      }));
+      return null;
+    }
 
     set((state) => ({
       indexingFolderIds: { ...state.indexingFolderIds, [folderId]: true },
@@ -83,7 +88,7 @@ export const createContextSlice: StateCreator<ContextSlice, [], [], ContextSlice
         indexingFolderIds: { ...state.indexingFolderIds, [folderId]: false },
         contextErrorByFolder: { ...state.contextErrorByFolder, [folderId]: message },
       }));
-      return { indexed: 0, failed: 0 };
+      return null;
     }
   },
 
