@@ -93,7 +93,9 @@ export const AgentRunRepository = {
     const todoId = input.todoId ?? null;
     db.exec("BEGIN IMMEDIATE;");
     try {
-      const existing = activeRunForTarget(input.folderId, todoId);
+      const existing = input.workflowStepRunId
+        ? this.getById(input.workflowStepRunId)
+        : activeRunForTarget(input.folderId, todoId);
       if (existing) {
         db.exec("COMMIT;");
         return { run: existing, created: false };
@@ -101,7 +103,7 @@ export const AgentRunRepository = {
 
       const now = Date.now();
       const run: AgentRunRecord = {
-        id: `ar-${now}-${Math.random().toString(36).slice(2, 8)}`,
+        id: input.workflowStepRunId ?? `ar-${now}-${Math.random().toString(36).slice(2, 8)}`,
         folderId: input.folderId,
         todoId,
         source: input.source,

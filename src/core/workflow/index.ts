@@ -6,6 +6,7 @@ export {
   runDueScheduledWorkflows,
   runWorkflow,
   resumeWorkflowRun,
+  resumeCompletedAgentParents,
   forkWorkflowRun,
   resolveWorkflowApproval,
   type WorkflowRuntime,

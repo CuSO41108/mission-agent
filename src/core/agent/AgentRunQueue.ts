@@ -205,7 +205,7 @@ export class AgentRunQueue {
       ...input,
       model: input.model ?? effectiveRuntime?.config.model ?? null,
     });
-    if (effectiveRuntime && !this.runtimeOverrides.has(queued.run.id)) {
+    if (effectiveRuntime && ["queued", "running", "waiting_approval"].includes(queued.run.status) && !this.runtimeOverrides.has(queued.run.id)) {
       this.runtimeOverrides.set(queued.run.id, effectiveRuntime);
     }
     if (queued.created) {

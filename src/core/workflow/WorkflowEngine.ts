@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { getDb } from "../db/client";
+import { AgentRunRepository } from "../repositories/agentRunRepository";
 import { AgentConfigRepository } from "../repositories/agentConfigRepository";
 import { ApprovalRepository, computeFolderStateEtag } from "../repositories/approvalRepository";
 import { FolderRepository } from "../repositories/folderRepository";
@@ -50,7 +51,7 @@ import {
 } from "./events";
 
 export interface WorkflowRuntime {
-  runAgent: (folderId: string) => Promise<{ ok: boolean; summary?: string; error?: string }>;
+  runAgent: (folderId: string, childRunId: string) => Promise<{ ok: boolean; pausedForApproval?: boolean; summary?: string; error?: string }>;
   runAgentNode?: (request: {
     /** 纯 Prompt / 上一节点输入模式不要求绑定任务舱。 */
     folderId: string | null;
@@ -396,6 +397,7 @@ function applyStateOverridesToGraph(
 }
 
 interface NodeExecutionResult {
+  waitingAgentId?: string;
   message: string;
   output: WorkflowDataEnvelope;
   outputRef?: string | null;
@@ -561,9 +563,13 @@ async function executeNode(
     case "run_agent": {
       const targetFolderId = requireFolderId(folderId, node);
       if (!runtime) throw new Error("工作流运行时尚未注册");
+      const childId = workflowChildId(runId, node.id);
+      const existing = AgentRunRepository.getById(childId);
       const config = AgentConfigRepository.findByFolder(targetFolderId);
-      if (!config?.enabled) throw new Error("目标任务舱的 Agent 未启用");
-      const result = await runtime.runAgent(targetFolderId);
+      if (!existing && FolderRepository.findById(targetFolderId)?.status !== "active") throw new Error("目标任务舱未启用");
+      if (!existing && !config?.enabled) throw new Error("目标任务舱的 Agent 未启用");
+      const result = await runtime.runAgent(targetFolderId, childId);
+      if (result.pausedForApproval) return { waitingAgentId: childId, message: result.summary || "等待 Agent 审批", output: input };
       changedFolderIds.add(targetFolderId);
       if (!result.ok) throw new Error(result.error || "Agent 执行失败");
       const summary = result.summary || "Agent 执行完成";
@@ -1077,7 +1083,8 @@ async function executePersistedRun(
         if (!step) throw new Error(`节点“${node.label}”缺少持久化步骤状态`);
 
         if (step.status === "running") {
-          if (uncertainStepRequiresReview(node)) {
+          const trackedChild = node.type === "run_agent" && AgentRunRepository.getById(workflowChildId(run.id, node.id));
+          if (!trackedChild && uncertainStepRequiresReview(node)) {
             const detail = `节点“${node.label}”上次中断时外部状态不确定，需要人工核对后再继续`;
             const nodeInput = buildNodeInputEnvelope(workflow, validated, node, dagState, context);
             let createdApproval: ApprovalRequestRecord | null = null;
@@ -1167,8 +1174,12 @@ async function executePersistedRun(
           break;
         }
 
-        const nonGateReady = readyIds.filter((id) => validated.nodesById.get(id)?.type !== "approval_gate");
+        let nonGateReady = readyIds.filter((id) => validated.nodesById.get(id)?.type !== "approval_gate");
         const gateReady = readyIds.filter((id) => validated.nodesById.get(id)?.type === "approval_gate");
+
+        // Drain sibling outcomes before a child can suspend the checkpoint.
+        const independent = nonGateReady.filter((id) => validated.nodesById.get(id)?.type !== "run_agent");
+        nonGateReady = independent.length ? independent : inFlight.size ? [] : nonGateReady.slice(0, 1);
 
         // 启动最多 MAX_PARALLEL_STEPS 个并行就绪的非审批门节点
         for (const nodeId of nonGateReady) {
@@ -1248,6 +1259,17 @@ async function executePersistedRun(
           }
 
           if (outcome.kind === "succeeded") {
+            if (outcome.result.waitingAgentId) {
+              WorkflowCheckpointRepository.saveStepAndCheckpointAtomic({
+                runId: run.id, leaseOwner, leaseEpoch, context, state: dagState,
+                stepUpdates: [{ stepId: outcome.node.id, status: "pending", outputRef: outcome.result.waitingAgentId }],
+                nextStepId: outcome.node.id, checkpointStatus: "running", releaseLease: true,
+              });
+              leaseAlreadyReleased = true;
+              pausedForApproval = true;
+              pauseMessage = outcome.result.message;
+              break;
+            }
             stepStatuses.set(outcome.node.id, "succeeded");
             dagState.stepOutputs[outcome.node.id] = outcome.result.output;
             context = outcome.result.output;
@@ -1699,6 +1721,21 @@ export async function runWorkflow(
     throw caught;
   }
   return executePersistedRun(workflow, run, event, trace, true);
+}
+
+function workflowChildId(runId: string, stepId: string): string {
+  return `workflow-agent:${runId}:${stepId}`;
+}
+
+// Lease checks also cover a process exit between child completion and checkpoint advancement.
+export async function resumeCompletedAgentParents(): Promise<void> {
+  const rows = getDb().prepare(`SELECT DISTINCT s.run_id FROM workflow_step_runs s
+    JOIN workflow_checkpoints c ON c.run_id=s.run_id
+    JOIN agent_runs a ON a.id='workflow-agent:' || s.run_id || ':' || s.step_id
+    WHERE c.status='running' AND (c.lease_owner IS NULL OR c.lease_expires_at <= ?)
+      AND (s.status='running' OR (s.status='pending' AND s.output_ref=a.id))
+      AND a.status NOT IN ('queued','running','waiting_approval')`).all(Date.now());
+  await Promise.all(rows.map(row => resumeWorkflowRun(String(row.run_id))));
 }
 
 /** 使用原计划版本和原 runId 从最后一个稳定业务边界继续。 */
