@@ -878,6 +878,26 @@ export class ToolRegistry {
     return null;
   }
 
+  async getMcpTool(
+    serverId: string,
+    toolName: string,
+  ): Promise<{ definition: ToolDefinition; provider: ToolProvider } | null> {
+    for (const provider of this.providers) {
+      if (provider.kind !== "mcp") continue;
+      const defs = await provider.listTools();
+      const found = defs.find(
+        (def) =>
+          def.serverId === serverId &&
+          (def.name === toolName ||
+            def.id === `mcp:${def.serverSlug ?? ""}:${toolName}`),
+      );
+      if (found) {
+        return { definition: found, provider };
+      }
+    }
+    return null;
+  }
+
   validateToolArgs(
     definition: ToolDefinition,
     args: unknown,

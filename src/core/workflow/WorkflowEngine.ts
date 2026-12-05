@@ -43,6 +43,7 @@ import {
   type WorkflowGraphValidation,
 } from "./graph";
 import { UncertainIntegrationStateError } from "../integrations/feishuConnector";
+import type { ToolRegistry } from "../tools/ToolRegistry";
 import {
   onWorkflowEvent,
   withWorkflowTrace,
@@ -95,6 +96,9 @@ export interface WorkflowRuntime {
     stepId: string;
     idempotencyKey: string;
   }) => Promise<{ ok: boolean; output?: unknown; error?: string; latencyMs?: number }>;
+  /** 统一工具注册表：若提供，DAG mcp_tool 节点将复用与 AgentLoop 一致的 Schema 校验、T0–T3 风险审批与溢出落盘策略。 */
+  toolRegistry?: ToolRegistry;
+  stateRoot?: string;
   emitRuntimeEvent?: (event: RuntimeEvent) => void;
   notify: (payload: { title: string; body: string; folderId: string | null }) => void;
   changed: (folderIds: string[]) => void;
@@ -162,6 +166,21 @@ function resolveFolderId(workflow: WorkflowRule, node: WorkflowGraphNode, event:
   if (!folderId) return null;
   if (!FolderRepository.findById(folderId)) throw new Error("工作流动作引用的任务舱不存在");
   return folderId;
+}
+
+function resolveApprovalTargetFolderId(params: {
+  node?: WorkflowGraphNode | null;
+  eventFolderId?: string | null;
+  runFolderId?: string | null;
+  triggerFolderId?: string | null;
+}): string | null {
+  return (
+    params.node?.config.folderId ||
+    params.eventFolderId ||
+    params.runFolderId ||
+    params.triggerFolderId ||
+    null
+  );
 }
 
 function requireFolderId(folderId: string | null, node: WorkflowGraphNode): string {
@@ -414,6 +433,8 @@ async function executeNode(
   idempotencyKey: string,
   changedFolderIds: Set<string>,
   dryRunSideEffects: boolean,
+  stepAttempts = 0,
+  approvedArgsOverride?: Record<string, unknown>,
 ): Promise<NodeExecutionResult> {
   const folderId = resolveFolderId(workflow, node, event);
   switch (node.type) {
@@ -472,9 +493,11 @@ async function executeNode(
       if (!mcpCfg?.serverId || !mcpCfg?.toolName) {
         throw new Error(`MCP 工具节点“${node.label}”缺少 serverId 或 toolName`);
       }
-      const renderedArgs = isPlainRecord(mcpCfg.argsTemplate)
-        ? (renderTemplateValue(mcpCfg.argsTemplate, input, event) as Record<string, unknown>)
-        : {};
+      const renderedArgs =
+        approvedArgsOverride ??
+        (isPlainRecord(mcpCfg.argsTemplate)
+          ? (renderTemplateValue(mcpCfg.argsTemplate, input, event) as Record<string, unknown>)
+          : {});
       if (dryRunSideEffects) {
         return {
           message: `[DryRun] 跳过 MCP 工具调用：${mcpCfg.toolName}`,
@@ -485,6 +508,38 @@ async function executeNode(
             toolName: mcpCfg.toolName,
             args: renderedArgs,
           }),
+        };
+      }
+      if (runtime?.toolRegistry) {
+        const resolvedTool = await runtime.toolRegistry.getMcpTool(mcpCfg.serverId, mcpCfg.toolName);
+        if (!resolvedTool) {
+          throw new Error(
+            `未在工具注册表中找到已启用的 MCP 工具“${mcpCfg.toolName}”（serverId=${mcpCfg.serverId}），请先在集成页启用并测试连接以同步工具列表`,
+          );
+        }
+        const execResult = await runtime.toolRegistry.executeTool(
+          resolvedTool.definition.name,
+          renderedArgs,
+          {
+            folderId: folderId ?? "",
+            runId,
+            stepId: node.id,
+            stepIndex: stepAttempts,
+            stateRoot: runtime.stateRoot,
+            idempotencyKey,
+          },
+        );
+        if (!execResult.ok) {
+          throw new Error(execResult.error || `MCP 工具“${mcpCfg.toolName}”执行失败`);
+        }
+        return {
+          message: `MCP 工具 ${mcpCfg.toolName} 执行完成`,
+          output: appendStepResult(
+            input,
+            node,
+            execResult.output ?? { text: execResult.outputText },
+          ),
+          outputRef: execResult.outputRef ?? null,
         };
       }
       if (!runtime?.callMcpTool) {
@@ -915,8 +970,10 @@ function createWorkflowApprovalIfAbsent(params: {
   input: WorkflowDataEnvelope;
   event: WorkflowEvent;
   riskTier: "T2" | "T3";
-  reasonCode: "EXPLICIT_GATE" | "UNCERTAIN_SIDE_EFFECT_ON_CRASH";
+  reasonCode: "EXPLICIT_GATE" | "PRE_EXEC_SIDE_EFFECT" | "UNCERTAIN_SIDE_EFFECT_ON_CRASH";
   previewText: string;
+  toolNameOverride?: string;
+  proposedArgsOverride?: Record<string, unknown>;
 }): ApprovalRequestRecord {
   const existing = ApprovalRepository.findPendingByStep(
     "workflow_run",
@@ -926,13 +983,19 @@ function createWorkflowApprovalIfAbsent(params: {
   );
   if (existing) return existing;
 
-  const folderId = params.node.config.folderId || params.event.folderId || params.workflow.trigger.folderId || null;
+  const folderId = resolveApprovalTargetFolderId({
+    node: params.node,
+    eventFolderId: params.event.folderId,
+    runFolderId: params.run.folderId,
+    triggerFolderId: params.workflow.trigger.folderId,
+  });
   const validFolder = folderId && FolderRepository.findById(folderId) ? folderId : null;
   const stateEtag = validFolder ? computeFolderStateEtag(validFolder) : null;
   const toolName =
-    params.node.type === "approval_gate"
+    params.toolNameOverride ??
+    (params.node.type === "approval_gate"
       ? params.node.config.approvalGate?.title?.trim() || params.node.label || "approval_gate"
-      : params.node.type;
+      : params.node.type);
 
   return ApprovalRepository.createPending({
     sourceType: "workflow_run",
@@ -942,13 +1005,15 @@ function createWorkflowApprovalIfAbsent(params: {
     riskTier: params.riskTier,
     reasonCode: params.reasonCode,
     toolName,
-    proposedArgsJson: JSON.stringify({
-      workflowId: params.workflow.id,
-      nodeId: params.node.id,
-      nodeType: params.node.type,
-      label: params.node.label,
-      input: params.input.data,
-    }),
+    proposedArgsJson: JSON.stringify(
+      params.proposedArgsOverride ?? {
+        workflowId: params.workflow.id,
+        nodeId: params.node.id,
+        nodeType: params.node.type,
+        label: params.node.label,
+        input: params.input.data,
+      },
+    ),
     previewText: params.previewText,
     idempotencyKey: params.step.idempotencyKey,
     stateEtag,
@@ -1120,7 +1185,12 @@ async function executePersistedRun(
                 type: "approval_required",
                 runId: run.id,
                 runKind: "workflow",
-                folderId: run.folderId,
+                folderId: resolveApprovalTargetFolderId({
+                  node,
+                  eventFolderId: event.folderId,
+                  runFolderId: run.folderId,
+                  triggerFolderId: workflow.trigger.folderId,
+                }),
                 stepId: node.id,
                 approval: createdApproval,
                 timestamp: Date.now(),
@@ -1177,8 +1247,12 @@ async function executePersistedRun(
         let nonGateReady = readyIds.filter((id) => validated.nodesById.get(id)?.type !== "approval_gate");
         const gateReady = readyIds.filter((id) => validated.nodesById.get(id)?.type === "approval_gate");
 
-        // Drain sibling outcomes before a child can suspend the checkpoint.
-        const independent = nonGateReady.filter((id) => validated.nodesById.get(id)?.type !== "run_agent");
+        // Drain sibling outcomes before a child or policy-gated MCP node can suspend the checkpoint.
+        const canSuspendCheckpoint = (id: string): boolean => {
+          const type = validated.nodesById.get(id)?.type;
+          return type === "run_agent" || (type === "mcp_tool" && !dryRunSideEffects && Boolean(runtime?.toolRegistry));
+        };
+        const independent = nonGateReady.filter((id) => !canSuspendCheckpoint(id));
         nonGateReady = independent.length ? independent : inFlight.size ? [] : nonGateReady.slice(0, 1);
 
         // 启动最多 MAX_PARALLEL_STEPS 个并行就绪的非审批门节点
@@ -1188,6 +1262,110 @@ async function executePersistedRun(
           const nodeInput = buildNodeInputEnvelope(workflow, validated, node, dagState, context);
           const inputHash = envelopeHash(nodeInput);
           const nodeConfigHash = computeNodeConfigHash(node);
+          let approvedMcpArgs: Record<string, unknown> | undefined;
+
+          // DAG mcp_tool 节点统一接入 ToolRegistry 的 T0–T3 风险分级与审批策略
+          if (node.type === "mcp_tool" && !dryRunSideEffects && runtime?.toolRegistry) {
+            const mcpCfg = node.config.mcpTool;
+            if (mcpCfg?.serverId && mcpCfg?.toolName) {
+              const resolvedMcp = await runtime.toolRegistry.getMcpTool(mcpCfg.serverId, mcpCfg.toolName);
+              if (resolvedMcp) {
+                const priorApprovedMcp = ApprovalRepository.listByRun(run.id).find(
+                  (item) =>
+                    item.sourceType === "workflow_run" &&
+                    item.stepId === node.id &&
+                    item.reasonCode === "PRE_EXEC_SIDE_EFFECT" &&
+                    (item.status === "approved" || item.status === "marked_completed"),
+                );
+
+                if (priorApprovedMcp) {
+                  try {
+                    const parsed = JSON.parse(
+                      priorApprovedMcp.approvedArgsJson ?? priorApprovedMcp.proposedArgsJson,
+                    );
+                    if (isPlainRecord(parsed)) {
+                      approvedMcpArgs = parsed;
+                    }
+                  } catch {
+                    // 保留模板渲染参数
+                  }
+                } else if (
+                  resolvedMcp.definition.riskTier === "T2" ||
+                  resolvedMcp.definition.riskTier === "T3"
+                ) {
+                  const renderedArgs = isPlainRecord(mcpCfg.argsTemplate)
+                    ? (renderTemplateValue(mcpCfg.argsTemplate, nodeInput, event) as Record<string, unknown>)
+                    : {};
+                  const validation = runtime.toolRegistry.validateToolArgs(
+                    resolvedMcp.definition,
+                    renderedArgs,
+                  );
+                  if (validation.ok) {
+                    const stepRecord = WorkflowStepRunRepository.find(run.id, node.id)!;
+                    const riskTier = resolvedMcp.definition.riskTier;
+                    const previewText = `工作流「${workflow.name}」的 MCP 节点「${node.label}」拟调用 ${riskTier} 工具 ${resolvedMcp.definition.name}，等待人工审批后执行。`;
+                    const approvalFolderId = resolveApprovalTargetFolderId({
+                      node,
+                      eventFolderId: event.folderId,
+                      runFolderId: run.folderId,
+                      triggerFolderId: workflow.trigger.folderId,
+                    });
+                    let createdApproval: ApprovalRequestRecord | null = null;
+                    WorkflowCheckpointRepository.saveStepAndCheckpointAtomic({
+                      runId: run.id,
+                      leaseOwner,
+                      leaseEpoch,
+                      stepUpdates: [
+                        {
+                          stepId: node.id,
+                          status: "needs_review",
+                          inputHash,
+                          nodeConfigHash,
+                          error: null,
+                        },
+                      ],
+                      context: nodeInput,
+                      nextStepId: node.id,
+                      checkpointStatus: "needs_review",
+                      state: dagState,
+                      releaseLease: true,
+                      withinTransaction: () => {
+                        createdApproval = createWorkflowApprovalIfAbsent({
+                          workflow,
+                          run,
+                          node,
+                          step: stepRecord,
+                          input: nodeInput,
+                          event,
+                          riskTier,
+                          reasonCode: "PRE_EXEC_SIDE_EFFECT",
+                          previewText,
+                          toolNameOverride: resolvedMcp.definition.name,
+                          proposedArgsOverride: renderedArgs,
+                        });
+                      },
+                    });
+                    leaseAlreadyReleased = true;
+                    pausedForApproval = true;
+                    pauseMessage = `等待人工审批：MCP 工具 ${mcpCfg.toolName} (${riskTier})`;
+
+                    if (createdApproval) {
+                      emitRuntimeEventSafe({
+                        type: "approval_required",
+                        runId: run.id,
+                        runKind: "workflow",
+                        folderId: approvalFolderId,
+                        stepId: node.id,
+                        approval: createdApproval,
+                        timestamp: Date.now(),
+                      });
+                    }
+                    break;
+                  }
+                }
+              }
+            }
+          }
 
           WorkflowCheckpointRepository.markStepRunningAtomic(
             run.id,
@@ -1220,6 +1398,8 @@ async function executePersistedRun(
             currentStep.idempotencyKey,
             changedFolderIds,
             dryRunSideEffects,
+            currentStep.attempts,
+            approvedMcpArgs,
           ).then(
             (result): ParallelStepOutcome => ({
               kind: "succeeded",
@@ -1247,6 +1427,10 @@ async function executePersistedRun(
             },
           );
           inFlight.set(node.id, task);
+        }
+
+        if (pausedForApproval) {
+          break;
         }
 
         if (inFlight.size > 0) {
@@ -1395,7 +1579,12 @@ async function executePersistedRun(
                 type: "approval_required",
                 runId: run.id,
                 runKind: "workflow",
-                folderId: run.folderId,
+                folderId: resolveApprovalTargetFolderId({
+                  node: outcome.node,
+                  eventFolderId: event.folderId,
+                  runFolderId: run.folderId,
+                  triggerFolderId: workflow.trigger.folderId,
+                }),
                 stepId: outcome.node.id,
                 approval: createdApproval,
                 timestamp: Date.now(),
@@ -1579,7 +1768,12 @@ async function executePersistedRun(
               type: "approval_required",
               runId: run.id,
               runKind: "workflow",
-              folderId: run.folderId,
+              folderId: resolveApprovalTargetFolderId({
+                node: gateNode,
+                eventFolderId: event.folderId,
+                runFolderId: run.folderId,
+                triggerFolderId: workflow.trigger.folderId,
+              }),
               stepId: gateNode.id,
               approval: createdApproval,
               timestamp: Date.now(),
@@ -1807,12 +2001,65 @@ export async function resolveWorkflowApproval(
 
   const run = WorkflowRunRepository.findById(existing.runId);
   const checkpoint = WorkflowCheckpointRepository.find(existing.runId);
+  const currentWorkflow = run ? WorkflowRepository.findById(run.workflowId) : null;
+  const baseGraph =
+    run && checkpoint
+      ? (WorkflowVersionRepository.findGraph(run.workflowId, checkpoint.planVersion) ??
+          (currentWorkflow ? workflowGraph(currentWorkflow) : null))
+      : null;
+  const storedState = checkpoint ? WorkflowCheckpointRepository.parseState(checkpoint) : null;
+  const effectiveGraph =
+    run && baseGraph ? applyStateOverridesToGraph(baseGraph, storedState, run.forkFromStepId) : null;
+  const validated = effectiveGraph ? validateWorkflowGraph(effectiveGraph) : null;
+  const targetNode = validated?.nodesById.get(existing.stepId) ?? null;
+  const event = checkpoint ? (checkpoint.event as unknown as WorkflowEvent) : null;
+
+  // 与创建审批时保持同一目标任务舱口径（节点目标舱 > 触发事件舱 > 运行所属舱 > 触发器默认舱）
+  const targetFolderId = resolveApprovalTargetFolderId({
+    node: targetNode,
+    eventFolderId: event?.folderId ?? null,
+    runFolderId: run?.folderId ?? null,
+    triggerFolderId: currentWorkflow?.trigger.folderId ?? null,
+  });
   const currentStateEtag =
-    run?.folderId && FolderRepository.findById(run.folderId)
-      ? computeFolderStateEtag(run.folderId)
+    targetFolderId !== null
+      ? FolderRepository.findById(targetFolderId)
+        ? computeFolderStateEtag(targetFolderId)
+        : null
       : undefined;
 
-  const resolved = ApprovalRepository.resolve(approvalId, decision, currentStateEtag);
+  let validateEditedArgs:
+    | ((toolName: string, editedArgs: Record<string, unknown>) => { ok: boolean; error?: string })
+    | undefined;
+  if (
+    decision.action === "approve" &&
+    decision.editedArgs !== undefined &&
+    existing.reasonCode === "PRE_EXEC_SIDE_EFFECT" &&
+    targetNode?.type === "mcp_tool" &&
+    runtime?.toolRegistry
+  ) {
+    const mcpCfg = targetNode.config.mcpTool;
+    const resolvedMcp = mcpCfg?.serverId && mcpCfg?.toolName
+      ? await runtime.toolRegistry.getMcpTool(mcpCfg.serverId, mcpCfg.toolName)
+      : await runtime.toolRegistry.getTool(existing.toolName);
+    if (!resolvedMcp) {
+      return {
+        ok: false,
+        errorCode: "INVALID_EDITED_ARGS",
+        error: `MCP 工具“${existing.toolName}”当前不可用，无法校验修改后的参数`,
+      };
+    }
+    validateEditedArgs = (_toolName, editedArgs) => {
+      const check = runtime!.toolRegistry!.validateToolArgs(resolvedMcp.definition, editedArgs);
+      return check.ok
+        ? { ok: true }
+        : { ok: false, error: `修改后的 MCP 工具参数未通过 Schema 校验：${check.errors.join("; ")}` };
+    };
+  }
+
+  const resolved = ApprovalRepository.resolve(approvalId, decision, currentStateEtag, {
+    validateEditedArgs,
+  });
   if (!resolved.ok) {
     return resolved;
   }
@@ -1822,7 +2069,7 @@ export async function resolveWorkflowApproval(
     type: "approval_resolved",
     runId: updatedApproval.runId,
     runKind: "workflow",
-    folderId: run?.folderId ?? null,
+    folderId: targetFolderId ?? run?.folderId ?? null,
     stepId: updatedApproval.stepId,
     approvalId: updatedApproval.id,
     status: updatedApproval.status,
@@ -1831,24 +2078,10 @@ export async function resolveWorkflowApproval(
     timestamp: Date.now(),
   });
 
-  if (!run || !checkpoint) {
+  if (!run || !checkpoint || !currentWorkflow || !baseGraph || !effectiveGraph || !validated || !event) {
     return { ok: true, approval: updatedApproval, resumed: false };
   }
 
-  const currentWorkflow = WorkflowRepository.findById(run.workflowId);
-  const baseGraph =
-    WorkflowVersionRepository.findGraph(run.workflowId, checkpoint.planVersion) ??
-    (currentWorkflow ? workflowGraph(currentWorkflow) : null);
-
-  if (!currentWorkflow || !baseGraph) {
-    return { ok: true, approval: updatedApproval, resumed: false };
-  }
-
-  const storedState = WorkflowCheckpointRepository.parseState(checkpoint);
-  const effectiveGraph = applyStateOverridesToGraph(baseGraph, storedState, run.forkFromStepId);
-  const validated = validateWorkflowGraph(effectiveGraph);
-  const targetNode = validated.nodesById.get(existing.stepId);
-  const event = checkpoint.event as unknown as WorkflowEvent;
   const triggerOut =
     storedState?.stepOutputs[validated.triggerNode.id] ??
     initialEnvelope({ ...currentWorkflow, graph: effectiveGraph, version: checkpoint.planVersion }, event);
