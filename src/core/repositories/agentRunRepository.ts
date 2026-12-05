@@ -443,6 +443,11 @@ export const AgentRunRepository = {
         WHERE id = ? AND status IN ('running', 'waiting_approval')
       `).run(status, Date.now(), result.summary, result.error, result.errorCode, id);
       db.prepare("DELETE FROM agent_resource_locks WHERE run_id = ?;").run(id);
+      if (status === "cancelled") {
+        db.prepare(`UPDATE approval_requests SET status='expired', decided_at=?, decision_note=?
+          WHERE source_type='agent_run' AND run_id=? AND status='pending'`)
+          .run(Date.now(), result.summary, id);
+      }
       db.exec("COMMIT;");
     } catch (error) {
       db.exec("ROLLBACK;");

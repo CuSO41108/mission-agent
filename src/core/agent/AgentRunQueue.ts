@@ -99,6 +99,9 @@ export function recoverDecidedAgentApprovals(): void {
   const db = getDb();
   db.exec("BEGIN IMMEDIATE");
   try {
+    db.prepare(`UPDATE approval_requests SET status='expired', decided_at=?,
+      decision_note='运行已取消' WHERE source_type='agent_run' AND status='pending'
+      AND run_id IN (SELECT id FROM agent_runs WHERE status='cancelled')`).run(Date.now());
     const rows = db.prepare(`SELECT a.id FROM approval_requests a
       JOIN agent_runs r ON r.id=a.run_id AND r.status='waiting_approval'
       JOIN agent_run_steps s ON s.id=a.step_id AND s.run_id=r.id
@@ -274,11 +277,18 @@ export class AgentRunQueue {
     }
 
     if (run.status === "waiting_approval") {
+      const pending = ApprovalRepository.listByRun(id).filter(item => item.status === "pending");
       AgentRunRepository.finish(id, "cancelled", {
         summary: reason,
         error: reason,
         errorCode,
       });
+      for (const approval of pending) {
+        this.dispatchRuntimeEvent({
+          type: "approval_resolved", runKind: "agent", runId: id, folderId: run.folderId,
+          approvalId: approval.id, status: "expired", decisionNote: reason, timestamp: Date.now(),
+        });
+      }
       this.runtimeOverrides.delete(id);
       const cancelled = AgentRunRepository.getById(id);
       if (cancelled) {
