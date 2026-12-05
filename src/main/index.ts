@@ -3,6 +3,7 @@
  * 负责：窗口/托盘/全局快捷键/生命周期/IPC 注册
  * 业务逻辑全部下沉到 src/core/
  */
+import { recoverDecidedAgentApprovals } from "../core/agent/AgentRunQueue";
 import {
   app,
   BrowserWindow,
@@ -987,6 +988,7 @@ function initAppDatabase(): void {
   try {
     initDatabase({ dbPath });
     migrateDatabase();
+    recoverDecidedAgentApprovals();
     const interruptedRuns = AgentRunRepository.recoverInterruptedRuns();
     if (interruptedRuns > 0) {
       console.warn(`[agent-run] 已将 ${interruptedRuns} 个异常中断的 Run 标记为取消`);

@@ -1,3 +1,5 @@
+import { getDb } from "../db/client";
+import type { ApprovalRequestRecord } from "../../shared/types";
 import type {
   ApprovalDecision,
   ApprovalResolveResult,
@@ -55,6 +57,71 @@ function resultFromRecord(run: AgentRunRecord): AgentResult {
     errorCode: run.errorCode ?? undefined,
     todoId: run.todoId ?? undefined,
   };
+}
+
+// The caller owns the transaction containing the approval decision.
+function applyAgentApproval(approval: ApprovalRequestRecord, decision: ApprovalDecision): void {
+  const db = getDb();
+  const run = AgentRunRepository.getById(approval.runId);
+  const step = AgentRunStepRepository.getById(approval.stepId);
+  if (run?.status !== "waiting_approval" || step?.runId !== run.id) {
+    throw new Error("审批已失去对应的等待步骤");
+  }
+  const reason = decision.decisionNote?.trim() || "用户拒绝了该工具调用";
+  if (decision.action === "approve") {
+    AgentRunStepRepository.update(step.id, {
+      status: "pending", argsJson: approval.approvedArgsJson ?? approval.proposedArgsJson,
+      argsHash: approval.argsHash, error: null,
+    });
+  } else {
+    const rejected = decision.action === "reject";
+    AgentRunStepRepository.update(step.id, {
+      status: rejected ? "rejected" : "succeeded",
+      outputJson: JSON.stringify(rejected
+        ? { rejectedByUser: true, toolName: approval.toolName, reason }
+        : { markedExternallyCompleted: true, toolName: approval.toolName, note: decision.decisionNote }),
+      error: rejected ? reason : null, finishedAt: Date.now(),
+    });
+  }
+  if (decision.action === "reject" && decision.abortRun) {
+    db.prepare(`UPDATE agent_runs SET status='cancelled', summary=?, error=?,
+      error_code='APPROVAL_REJECTED', finished_at=?, lease_owner=NULL WHERE id=?`)
+      .run(reason, reason, Date.now(), run.id);
+    db.prepare("DELETE FROM agent_resource_locks WHERE run_id=?").run(run.id);
+  } else {
+    db.prepare(`UPDATE agent_runs SET status='queued', error=NULL, error_code=NULL,
+      finished_at=NULL WHERE id=?`).run(run.id);
+  }
+}
+
+// Older releases committed the approval before advancing its step and run.
+export function recoverDecidedAgentApprovals(): void {
+  const db = getDb();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const rows = db.prepare(`SELECT a.id FROM approval_requests a
+      JOIN agent_runs r ON r.id=a.run_id AND r.status='waiting_approval'
+      JOIN agent_run_steps s ON s.id=a.step_id AND s.run_id=r.id
+      WHERE a.source_type='agent_run' AND a.status IN ('approved','marked_completed')
+        AND s.step_index=r.checkpoint_step_index
+        AND s.status IN ('waiting_approval','pending','succeeded')
+        AND NOT EXISTS (SELECT 1 FROM approval_requests p WHERE p.run_id=r.id AND p.status='pending')
+        AND (SELECT count(*) FROM approval_requests other WHERE other.run_id=r.id
+             AND other.iteration=a.iteration AND other.source_type='agent_run')=1`).all();
+    for (const row of rows) {
+      const approval = ApprovalRepository.getById(String(row.id))!;
+      const step = AgentRunStepRepository.getById(approval.stepId)!;
+      if (approval.status === "approved" && step.status === "succeeded") continue;
+      applyAgentApproval(approval, {
+        action: approval.status === "approved" ? "approve" : "mark_externally_completed",
+        decisionNote: approval.decisionNote ?? undefined,
+      });
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 /**
@@ -306,6 +373,9 @@ export class AgentRunQueue {
       approvalId,
       decision,
       currentStateEtag,
+      { applyDecision: (approval) => {
+        if (approval.sourceType === "agent_run") applyAgentApproval(approval, decision);
+      } },
     );
     if (!resolved.ok) {
       return resolved;
@@ -329,98 +399,13 @@ export class AgentRunQueue {
       return resolved;
     }
 
-    if (decision.action === "approve") {
-      AgentRunStepRepository.update(updatedApproval.stepId, {
-        status: "pending",
-        argsJson:
-          updatedApproval.approvedArgsJson ?? updatedApproval.proposedArgsJson,
-        argsHash: updatedApproval.argsHash,
-        error: null,
-      });
-      const requeued = AgentRunRepository.requeueFromApproval(run.id);
-      if (requeued) {
-        this.emit(requeued);
-        this.emitRunStatus(requeued);
-        this.pump();
-      }
-      return {
-        ok: true,
-        approval: updatedApproval,
-        resumed: Boolean(requeued),
-      };
-    }
-
-    if (decision.action === "mark_externally_completed") {
-      const note =
-        decision.decisionNote?.trim() ||
-        "用户已人工核对并确认该外部副作用已完成，跳过重发。";
-      AgentRunStepRepository.update(updatedApproval.stepId, {
-        status: "succeeded",
-        outputJson: JSON.stringify({
-          markedExternallyCompleted: true,
-          toolName: updatedApproval.toolName,
-          note,
-        }),
-        error: null,
-        finishedAt: Date.now(),
-      });
-      const requeued = AgentRunRepository.requeueFromApproval(run.id);
-      if (requeued) {
-        this.emit(requeued);
-        this.emitRunStatus(requeued);
-        this.pump();
-      }
-      return {
-        ok: true,
-        approval: updatedApproval,
-        resumed: Boolean(requeued),
-      };
-    }
-
-    // decision.action === "reject"
-    const rejectReason = decision.decisionNote?.trim() || "用户拒绝了该工具调用";
-    AgentRunStepRepository.update(updatedApproval.stepId, {
-      status: "rejected",
-      outputJson: JSON.stringify({
-        rejectedByUser: true,
-        toolName: updatedApproval.toolName,
-        reason: rejectReason,
-      }),
-      error: rejectReason,
-      finishedAt: Date.now(),
-    });
-
-    if (decision.abortRun) {
-      AgentRunRepository.finish(run.id, "cancelled", {
-        summary: `审批被拒绝并中止运行：${rejectReason}`,
-        error: rejectReason,
-        errorCode: "APPROVAL_REJECTED",
-      });
-      this.runtimeOverrides.delete(run.id);
-      const cancelled = AgentRunRepository.getById(run.id);
-      if (cancelled) {
-        this.emit(cancelled);
-        this.emitRunStatus(cancelled);
-        this.settle(cancelled);
-      }
-      return {
-        ok: true,
-        approval: updatedApproval,
-        resumed: false,
-      };
-    }
-
-    const requeued = AgentRunRepository.requeueFromApproval(run.id);
-    if (requeued) {
-      this.emit(requeued);
-      this.emitRunStatus(requeued);
-      this.pump();
-    }
-    return {
-      ok: true,
-      approval: updatedApproval,
-      resumed: Boolean(requeued),
-    };
+    const updated = AgentRunRepository.getById(run.id)!;
+    if (updated.status === "cancelled") this.runtimeOverrides.delete(run.id);
+    this.emit(updated);
+    this.emitRunStatus(updated);
+    if (updated.status === "cancelled") this.settle(updated);
+    this.pump();
+    return { ...resolved, resumed: updated.status === "queued" };
   }
 
   private maxConcurrentRuns(): number {
