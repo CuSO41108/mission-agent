@@ -84,6 +84,7 @@ import { DEEPSEEK_REQUEST_TIMEOUT_MS } from "./schedulerPolicy";
 import {
   createWorkflowModelRuntime,
   findWorkflowModelProfileReferences,
+  recoverInterruptedWorkflowRuns,
   registerWorkflowRuntime,
   resumeWorkflowRun,
   resumeCompletedAgentParents,
@@ -991,7 +992,11 @@ function initAppDatabase(): void {
     recoverDecidedAgentApprovals();
     const interruptedRuns = AgentRunRepository.recoverInterruptedRuns();
     if (interruptedRuns > 0) {
-      console.warn(`[agent-run] 已将 ${interruptedRuns} 个异常中断的 Run 标记为取消`);
+      console.warn(`[agent-run] 已恢复 ${interruptedRuns} 个异常中断的 Run`);
+    }
+    const interruptedWorkflowRuns = recoverInterruptedWorkflowRuns();
+    if (interruptedWorkflowRuns > 0) {
+      console.warn(`[workflow] 已恢复 ${interruptedWorkflowRuns} 个异常中断的工作流运行`);
     }
     if (isFirstLaunch) {
       seedDatabase();
@@ -1193,6 +1198,7 @@ app.on("window-all-closed", () => {
 
 // 退出前清理
 app.on("before-quit", () => {
+  isQuitting = true;
   globalShortcut.unregisterAll();
   stopScheduler();
   agentRunQueue.stop();

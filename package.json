@@ -33,6 +33,7 @@
     "prepare": "electron-vite build",
     "package:check": "node scripts/package-check.mjs",
     "test:approval-restart": "node scripts/approval-restart-e2e.cjs",
+    "test:crash-injection": "node scripts/crash-injection-e2e.cjs",
     "test:smoke": "node scripts/electron-smoke.cjs"
   },
   "dependencies": {

@@ -1921,6 +1921,264 @@ function workflowChildId(runId: string, stepId: string): string {
   return `workflow-agent:${runId}:${stepId}`;
 }
 
+/**
+ * 启动期工作流崩溃恢复（与 AgentRunRepository.recoverInterruptedRuns 对称）：
+ * - 清理上次异常退出遗留的僵尸租约（单实例应用重启后旧进程已不存在，无需干等 60s 租约过期）；
+ * - 若有处于 running 状态的外部副作用步骤（send_feishu_message / mcp_tool / notify / 未落库子 Agent），
+ *   不盲目重发，原子升级为 needs_review 并创建 T3 UNCERTAIN_SIDE_EFFECT_ON_CRASH 对账审批单；
+ * - 若仅存在非副作用运行中步骤，重置为 pending 并将 Run 标为 interrupted，允许立即断点续跑；
+ * - 若步骤关联的 run_agent 子任务已持久化，则回退为等待子任务状态，交由 resumeCompletedAgentParents 接管。
+ */
+export function recoverInterruptedWorkflowRuns(): number {
+  const db = getDb();
+  const now = Date.now();
+  db.exec("BEGIN IMMEDIATE;");
+  try {
+    const candidateRows = db
+      .prepare(
+        `SELECT r.id
+         FROM workflow_runs r
+         LEFT JOIN workflow_checkpoints c ON c.run_id = r.id
+         WHERE r.status = 'running'
+            OR (c.status = 'running' AND c.lease_owner IS NOT NULL);`,
+      )
+      .all() as Array<{ id: string }>;
+
+    for (const row of candidateRows) {
+      const run = WorkflowRunRepository.findById(String(row.id));
+      if (!run) continue;
+      const checkpoint = WorkflowCheckpointRepository.find(run.id);
+      if (!checkpoint) {
+        db.prepare(
+          `UPDATE workflow_runs
+           SET status = 'interrupted',
+               message = '应用在工作流执行完成前退出',
+               finished_at = ?
+           WHERE id = ?;`,
+        ).run(now, run.id);
+        continue;
+      }
+
+      if (checkpoint.status === "completed") {
+        db.prepare(
+          `UPDATE workflow_checkpoints
+           SET lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+           WHERE run_id = ?;`,
+        ).run(now, run.id);
+        db.prepare(
+          `UPDATE workflow_runs
+           SET status = 'success',
+               message = CASE WHEN message = '' OR message = '工作流正在执行' THEN '工作流执行完成' ELSE message END,
+               finished_at = ?
+           WHERE id = ?;`,
+        ).run(now, run.id);
+        continue;
+      }
+
+      if (checkpoint.status === "failed") {
+        db.prepare(
+          `UPDATE workflow_checkpoints
+           SET lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+           WHERE run_id = ?;`,
+        ).run(now, run.id);
+        db.prepare(
+          `UPDATE workflow_runs
+           SET status = 'failed',
+               message = CASE WHEN message = '' OR message = '工作流正在执行' THEN '工作流执行失败' ELSE message END,
+               finished_at = ?
+           WHERE id = ?;`,
+        ).run(now, run.id);
+        continue;
+      }
+
+      if (checkpoint.status === "needs_review") {
+        db.prepare(
+          `UPDATE workflow_checkpoints
+           SET lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+           WHERE run_id = ?;`,
+        ).run(now, run.id);
+        db.prepare(
+          `UPDATE workflow_runs
+           SET status = 'interrupted',
+               message = CASE WHEN message = '' OR message = '工作流正在执行' THEN '工作流正在等待人工审批或核对' ELSE message END,
+               finished_at = ?
+           WHERE id = ?;`,
+        ).run(now, run.id);
+        continue;
+      }
+
+      const currentWorkflow = WorkflowRepository.findById(run.workflowId);
+      const baseGraph =
+        WorkflowVersionRepository.findGraph(run.workflowId, checkpoint.planVersion) ??
+        (currentWorkflow ? workflowGraph(currentWorkflow) : null);
+
+      if (!currentWorkflow || !baseGraph) {
+        db.prepare(
+          `UPDATE workflow_step_runs
+           SET status = 'failed',
+               error = '应用在工作流执行完成前退出，且无法加载工作流定义',
+               finished_at = ?
+           WHERE run_id = ? AND status = 'running';`,
+        ).run(now, run.id);
+        db.prepare(
+          `UPDATE workflow_checkpoints
+           SET status = 'failed',
+               lease_owner = NULL,
+               lease_expires_at = NULL,
+               updated_at = ?
+           WHERE run_id = ?;`,
+        ).run(now, run.id);
+        db.prepare(
+          `UPDATE workflow_runs
+           SET status = 'failed',
+               message = '应用在工作流执行完成前退出，且无法加载工作流定义',
+               finished_at = ?
+           WHERE id = ?;`,
+        ).run(now, run.id);
+        continue;
+      }
+
+      const storedState = WorkflowCheckpointRepository.parseState(checkpoint);
+      const effectiveGraph = applyStateOverridesToGraph(baseGraph, storedState, run.forkFromStepId);
+      const validated = validateWorkflowGraph(effectiveGraph);
+      const workflowForRun: WorkflowRule = {
+        ...currentWorkflow,
+        graph: effectiveGraph,
+        version: checkpoint.planVersion,
+      };
+      const event = checkpoint.event as unknown as WorkflowEvent;
+      const steps = WorkflowStepRunRepository.list(run.id);
+      const triggerOut =
+        storedState?.stepOutputs[validated.triggerNode.id] ??
+        initialEnvelope(workflowForRun, event);
+      const dagState: WorkflowDagSchedulerState = storedState
+        ? {
+            ...storedState,
+            stepOutputs: {
+              [validated.triggerNode.id]: triggerOut,
+              ...storedState.stepOutputs,
+            },
+            edgeStates: { ...storedState.edgeStates },
+            branchErrors: storedState.branchErrors ? { ...storedState.branchErrors } : undefined,
+          }
+        : reconstructDagStateFromSteps(validated, triggerOut, steps);
+
+      const runningSteps = steps.filter((step) => step.status === "running");
+      const uncertainNodes: Array<{ node: WorkflowGraphNode; step: WorkflowStepRunRecord }> = [];
+      let waitingTrackedAgent = false;
+
+      for (const step of runningSteps) {
+        const node = validated.nodesById.get(step.stepId);
+        if (!node || node.type === "trigger") {
+          WorkflowStepRunRepository.resetPending(run.id, step.stepId);
+          continue;
+        }
+        const childId = workflowChildId(run.id, node.id);
+        const trackedChild = node.type === "run_agent" ? AgentRunRepository.getById(childId) : null;
+        if (trackedChild) {
+          db.prepare(
+            `UPDATE workflow_step_runs
+             SET status = 'pending',
+                 output_ref = ?,
+                 error = NULL,
+                 finished_at = NULL
+             WHERE run_id = ? AND step_id = ?;`,
+          ).run(childId, run.id, step.stepId);
+          waitingTrackedAgent = true;
+          continue;
+        }
+        if (uncertainStepRequiresReview(node)) {
+          uncertainNodes.push({ node, step });
+        } else {
+          WorkflowStepRunRepository.resetPending(run.id, step.stepId);
+        }
+      }
+
+      if (uncertainNodes.length > 0) {
+        for (const { node, step } of uncertainNodes) {
+          const detail = `节点“${node.label}”上次中断时外部状态不确定，需要人工核对后再继续`;
+          const nodeInput = buildNodeInputEnvelope(
+            workflowForRun,
+            validated,
+            node,
+            dagState,
+            checkpoint.context,
+          );
+          db.prepare(
+            `UPDATE workflow_step_runs
+             SET status = 'needs_review',
+                 error = ?,
+                 finished_at = ?
+             WHERE run_id = ? AND step_id = ?;`,
+          ).run(detail, now, run.id, node.id);
+
+          createWorkflowApprovalIfAbsent({
+            workflow: workflowForRun,
+            run,
+            node,
+            step,
+            input: nodeInput,
+            event,
+            riskTier: "T3",
+            reasonCode: "UNCERTAIN_SIDE_EFFECT_ON_CRASH",
+            previewText: detail,
+          });
+        }
+
+        const primary = uncertainNodes[0].node;
+        const summary =
+          uncertainNodes.length === 1
+            ? `节点“${primary.label}”上次中断时外部状态不确定，已转为 T3 人工对账审批`
+            : `${uncertainNodes.length} 个副作用节点在中断时外部状态不确定，已转为 T3 人工对账审批`;
+
+        db.prepare(
+          `UPDATE workflow_checkpoints
+           SET status = 'needs_review',
+               next_step_id = ?,
+               lease_owner = NULL,
+               lease_expires_at = NULL,
+               updated_at = ?
+           WHERE run_id = ?;`,
+        ).run(primary.id, now, run.id);
+
+        db.prepare(
+          `UPDATE workflow_runs
+           SET status = 'interrupted',
+               message = ?,
+               finished_at = ?
+           WHERE id = ?;`,
+        ).run(summary, now, run.id);
+      } else {
+        const message = waitingTrackedAgent
+          ? "应用中断后已释放工作流租约，等待子 Agent 状态恢复"
+          : "应用在工作流执行完成前退出，可点击断点续跑恢复";
+
+        db.prepare(
+          `UPDATE workflow_checkpoints
+           SET lease_owner = NULL,
+               lease_expires_at = NULL,
+               updated_at = ?
+           WHERE run_id = ?;`,
+        ).run(now, run.id);
+
+        db.prepare(
+          `UPDATE workflow_runs
+           SET status = 'interrupted',
+               message = ?,
+               finished_at = ?
+           WHERE id = ?;`,
+        ).run(message, now, run.id);
+      }
+    }
+
+    db.exec("COMMIT;");
+    return candidateRows.length;
+  } catch (error) {
+    db.exec("ROLLBACK;");
+    throw error;
+  }
+}
+
 // Lease checks also cover a process exit between child completion and checkpoint advancement.
 export async function resumeCompletedAgentParents(): Promise<void> {
   const rows = getDb().prepare(`SELECT DISTINCT s.run_id FROM workflow_step_runs s
@@ -2093,7 +2351,13 @@ export async function resolveWorkflowApproval(
       }
     : reconstructDagStateFromSteps(validated, triggerOut, WorkflowStepRunRepository.list(run.id));
 
+  const hasRemainingPending = () =>
+    ApprovalRepository.listByRun(run.id).some(
+      (item) => item.sourceType === "workflow_run" && item.status === "pending",
+    );
+
   if (decision.action === "approve") {
+    const remainingPending = hasRemainingPending();
     if (targetNode?.type === "approval_gate") {
       const gateInput = buildNodeInputEnvelope(
         currentWorkflow,
@@ -2123,11 +2387,31 @@ export async function resolveWorkflowApproval(
       for (const edge of validated.outgoingEdges.get(targetNode.id) ?? []) {
         dagState.edgeStates[edge.id] = "active";
       }
-      WorkflowCheckpointRepository.saveBoundary(run.id, gateOutput, null, "running", dagState);
+      WorkflowCheckpointRepository.saveBoundary(
+        run.id,
+        gateOutput,
+        null,
+        remainingPending ? "needs_review" : "running",
+        dagState,
+      );
     } else {
       // T3 崩溃不确定节点批准重试
       WorkflowStepRunRepository.resetPending(run.id, existing.stepId);
-      WorkflowCheckpointRepository.saveBoundary(run.id, checkpoint.context, existing.stepId, "running", dagState);
+      WorkflowCheckpointRepository.saveBoundary(
+        run.id,
+        checkpoint.context,
+        existing.stepId,
+        remainingPending ? "needs_review" : "running",
+        dagState,
+      );
+    }
+    if (remainingPending) {
+      return {
+        ok: true,
+        approval: updatedApproval,
+        resumed: false,
+        workflowRun: run,
+      };
     }
     const resumedRun = await resumeWorkflowRun(run.id);
     return {
@@ -2139,6 +2423,7 @@ export async function resolveWorkflowApproval(
   }
 
   if (decision.action === "mark_externally_completed") {
+    const remainingPending = hasRemainingPending();
     const note = decision.decisionNote?.trim() || "人工核对确认外部副作用已完成，跳过重发";
     const externalOutput: WorkflowDataEnvelope = {
       version: 1,
@@ -2161,7 +2446,21 @@ export async function resolveWorkflowApproval(
     for (const edge of validated.outgoingEdges.get(existing.stepId) ?? []) {
       dagState.edgeStates[edge.id] = "active";
     }
-    WorkflowCheckpointRepository.saveBoundary(run.id, externalOutput, null, "running", dagState);
+    WorkflowCheckpointRepository.saveBoundary(
+      run.id,
+      externalOutput,
+      null,
+      remainingPending ? "needs_review" : "running",
+      dagState,
+    );
+    if (remainingPending) {
+      return {
+        ok: true,
+        approval: updatedApproval,
+        resumed: false,
+        workflowRun: run,
+      };
+    }
     const resumedRun = await resumeWorkflowRun(run.id);
     return {
       ok: true,
@@ -2174,11 +2473,26 @@ export async function resolveWorkflowApproval(
   // decision.action === "reject"
   const rejectReason = decision.decisionNote?.trim() || "人工审批拒绝";
   if (decision.abortRun === false) {
+    const remainingPending = hasRemainingPending();
     WorkflowStepRunRepository.markSkipped(run.id, existing.stepId, rejectReason);
     for (const edge of validated.outgoingEdges.get(existing.stepId) ?? []) {
       dagState.edgeStates[edge.id] = "inactive";
     }
-    WorkflowCheckpointRepository.saveBoundary(run.id, checkpoint.context, null, "running", dagState);
+    WorkflowCheckpointRepository.saveBoundary(
+      run.id,
+      checkpoint.context,
+      null,
+      remainingPending ? "needs_review" : "running",
+      dagState,
+    );
+    if (remainingPending) {
+      return {
+        ok: true,
+        approval: updatedApproval,
+        resumed: false,
+        workflowRun: run,
+      };
+    }
     const resumedRun = await resumeWorkflowRun(run.id);
     return {
       ok: true,
@@ -2190,6 +2504,13 @@ export async function resolveWorkflowApproval(
 
   WorkflowStepRunRepository.markFailed(run.id, existing.stepId, rejectReason, false);
   WorkflowCheckpointRepository.saveBoundary(run.id, checkpoint.context, existing.stepId, "failed", dagState);
+  getDb()
+    .prepare(
+      `UPDATE approval_requests
+       SET status = 'expired', decided_at = ?, decision_note = '工作流运行已中止'
+       WHERE source_type = 'workflow_run' AND run_id = ? AND status = 'pending';`,
+    )
+    .run(Date.now(), run.id);
   run.status = "failed";
   run.message = rejectReason;
   run.finishedAt = Date.now();
