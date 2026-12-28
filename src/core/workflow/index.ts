@@ -7,6 +7,7 @@ export {
   runWorkflow,
   resumeWorkflowRun,
   resumeCompletedAgentParents,
+  recoverInterruptedWorkflowRuns,
   forkWorkflowRun,
   resolveWorkflowApproval,
   type WorkflowRuntime,

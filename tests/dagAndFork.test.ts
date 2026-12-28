@@ -25,6 +25,7 @@ import {
 } from "../src/core/workflow/graph";
 import {
   forkWorkflowRun,
+  recoverInterruptedWorkflowRuns,
   registerWorkflowRuntime,
   resolveWorkflowApproval,
   resumeWorkflowRun,
@@ -1452,6 +1453,285 @@ test("跨任务舱工作流审批 ETag 绑定节点目标舱：不受触发舱�
     if (!driftRes3.ok) {
       assert.equal(driftRes3.errorCode, "APPROVAL_STATE_DRIFT");
     }
+  } finally {
+    dispose();
+    closeDatabase();
+  }
+});
+
+test("启动期工作流崩溃恢复 (recoverInterruptedWorkflowRuns)：直调外部副作用强杀后释放僵尸租约并自动升 T3 对账", async () => {
+  initDatabase({ dbPath: ":memory:" });
+  migrateDatabase();
+  let feishuCalls = 0;
+  let notifyCalls = 0;
+  const dispose = registerWorkflowRuntime({
+    runAgent: async () => ({ ok: true }),
+    sendIntegrationMessage: async () => {
+      feishuCalls += 1;
+      return { integrationId: "int-1", targetId: "webhook", messageLength: 4, messageHash: "h1" };
+    },
+    notify: () => {
+      notifyCalls += 1;
+    },
+    changed: () => undefined,
+  });
+
+  try {
+    const folder = createFolder({
+      name: "工作流崩溃恢复舱",
+      category: "ops",
+      priority: "high",
+      deadline: null,
+      agentEnabled: true,
+    });
+    const graph: WorkflowGraph = {
+      schemaVersion: 2,
+      nodes: [
+        { id: "trigger", type: "trigger", label: "触发", x: 0, y: 0, config: {} },
+        { id: "send_fs", type: "send_feishu_message", label: "发飞书", x: 200, y: 0, config: {} },
+        { id: "after_notify", type: "notify", label: "后续通知", x: 400, y: 0, config: { message: "after-crash" } },
+      ],
+      edges: [
+        { id: "e1", sourceNodeId: "trigger", sourcePort: "output", targetNodeId: "send_fs", targetPort: "input" },
+        { id: "e2", sourceNodeId: "send_fs", sourcePort: "output", targetNodeId: "after_notify", targetPort: "input" },
+      ],
+    };
+    const wf = insertWorkflowWithGraph("wf-crash-recover-se", "副作用强杀恢复", graph, folder.id);
+    const now = Date.now();
+    const runId = "wfr-crashed-side-effect";
+    WorkflowRunRepository.insert({
+      id: runId,
+      workflowId: wf.id,
+      status: "running",
+      triggerType: "manual",
+      folderId: folder.id,
+      message: "工作流正在执行",
+      startedAt: now,
+      finishedAt: now,
+      planVersion: 1,
+      resumedFromRunId: null,
+      forkFromStepId: null,
+    });
+    WorkflowStepRunRepository.initialize(runId, ["send_fs", "after_notify"]);
+    WorkflowStepRunRepository.markRunning(runId, "send_fs", "hash-1");
+    WorkflowCheckpointRepository.create({
+      runId,
+      workflowId: wf.id,
+      planVersion: 1,
+      event: { type: "manual", folderId: folder.id, timestamp: now },
+      context: { version: 1, data: { trigger: { type: "manual", folderId: folder.id } } },
+      nextStepId: "send_fs",
+      status: "running",
+      leaseOwner: "workflow-dead-pid",
+      leaseExpiresAt: now + 60_000, // 租约尚未到期，但旧进程已被强杀
+      updatedAt: now,
+      stateJson: JSON.stringify({
+        readyQueue: ["send_fs"],
+        edgeStates: { e1: "active", e2: "pending" },
+        stepOutputs: { trigger: { version: 1, data: { trigger: { type: "manual", folderId: folder.id } } } },
+      }),
+      leaseEpoch: 1,
+    });
+
+    assert.equal(recoverInterruptedWorkflowRuns(), 1);
+    // 幂等性：再次调用不重复恢复或重复建单
+    assert.equal(recoverInterruptedWorkflowRuns(), 0);
+
+    const recoveredRun = WorkflowRunRepository.findById(runId);
+    assert.equal(recoveredRun?.status, "interrupted");
+    const cp = WorkflowCheckpointRepository.find(runId);
+    assert.equal(cp?.status, "needs_review");
+    assert.equal(cp?.leaseOwner, null);
+    assert.equal(cp?.leaseExpiresAt, null);
+    assert.equal(WorkflowStepRunRepository.find(runId, "send_fs")?.status, "needs_review");
+
+    const pending = ApprovalRepository.listPending();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].sourceType, "workflow_run");
+    assert.equal(pending[0].runId, runId);
+    assert.equal(pending[0].stepId, "send_fs");
+    assert.equal(pending[0].riskTier, "T3");
+    assert.equal(pending[0].reasonCode, "UNCERTAIN_SIDE_EFFECT_ON_CRASH");
+
+    // 审批前不可绕过直接续跑
+    await assert.rejects(() => resumeWorkflowRun(runId), /审批|核对/);
+
+    // 人工核实已送达 -> 标记外部已完成 -> 跳过重发并立即续跑后续步骤
+    const resolved = await resolveWorkflowApproval(pending[0].id, {
+      action: "mark_externally_completed",
+      decisionNote: "已在外部核实送达",
+    });
+    assert.equal(resolved.ok, true);
+    if (resolved.ok) {
+      assert.equal(resolved.resumed, true);
+      assert.equal(resolved.workflowRun?.status, "success");
+    }
+    assert.equal(feishuCalls, 0, "标记外部完成后不得重复调用飞书发送");
+    assert.equal(notifyCalls, 1, "下游通知节点应续跑执行一次");
+    assert.equal(WorkflowCheckpointRepository.find(runId)?.status, "completed");
+  } finally {
+    dispose();
+    closeDatabase();
+  }
+});
+
+test("启动期工作流崩溃恢复：非副作用步骤释放僵尸租约并可立即断点续跑，并行副作用崩溃全部对账后才续跑", async () => {
+  initDatabase({ dbPath: ":memory:" });
+  migrateDatabase();
+  let feishuCalls = 0;
+  let notifyCalls = 0;
+  const dispose = registerWorkflowRuntime({
+    runAgent: async () => ({ ok: true }),
+    sendIntegrationMessage: async () => {
+      feishuCalls += 1;
+      return { integrationId: "int-1", targetId: "webhook", messageLength: 4, messageHash: "h2" };
+    },
+    notify: () => {
+      notifyCalls += 1;
+    },
+    changed: () => undefined,
+  });
+
+  try {
+    const folder = createFolder({
+      name: "非副作用与并行崩溃舱",
+      category: "ops",
+      priority: "medium",
+      deadline: null,
+      agentEnabled: true,
+    });
+
+    // 场景 1：非副作用步骤 write_timeline 崩溃 -> 释放租约、重置 pending、可立即 resumeWorkflowRun
+    const simpleGraph: WorkflowGraph = {
+      schemaVersion: 2,
+      nodes: [
+        { id: "trigger", type: "trigger", label: "触发", x: 0, y: 0, config: {} },
+        { id: "log_step", type: "write_timeline", label: "写时间线", x: 200, y: 0, config: { folderId: folder.id, message: "recovered-log" } },
+      ],
+      edges: [
+        { id: "e1", sourceNodeId: "trigger", sourcePort: "output", targetNodeId: "log_step", targetPort: "input" },
+      ],
+    };
+    const wf1 = insertWorkflowWithGraph("wf-crash-non-se", "非副作用崩溃", simpleGraph, folder.id);
+    const now = Date.now();
+    const runId1 = "wfr-crashed-non-se";
+    WorkflowRunRepository.insert({
+      id: runId1,
+      workflowId: wf1.id,
+      status: "running",
+      triggerType: "manual",
+      folderId: folder.id,
+      message: "工作流正在执行",
+      startedAt: now,
+      finishedAt: now,
+      planVersion: 1,
+      resumedFromRunId: null,
+      forkFromStepId: null,
+    });
+    WorkflowStepRunRepository.initialize(runId1, ["log_step"]);
+    WorkflowStepRunRepository.markRunning(runId1, "log_step", "hash-log");
+    WorkflowCheckpointRepository.create({
+      runId: runId1,
+      workflowId: wf1.id,
+      planVersion: 1,
+      event: { type: "manual", folderId: folder.id, timestamp: now },
+      context: { version: 1, data: { trigger: { type: "manual", folderId: folder.id } } },
+      nextStepId: "log_step",
+      status: "running",
+      leaseOwner: "workflow-dead-pid-1",
+      leaseExpiresAt: now + 60_000,
+      updatedAt: now,
+      stateJson: JSON.stringify({
+        readyQueue: ["log_step"],
+        edgeStates: { e1: "active" },
+        stepOutputs: { trigger: { version: 1, data: { trigger: { type: "manual", folderId: folder.id } } } },
+      }),
+      leaseEpoch: 1,
+    });
+
+    // 场景 2：并行两个外部副作用步骤同时 running 时崩溃 -> 建两张 T3 单，全部分辨后才续跑下游
+    const parallelGraph: WorkflowGraph = {
+      schemaVersion: 2,
+      nodes: [
+        { id: "trigger", type: "trigger", label: "触发", x: 0, y: 0, config: {} },
+        { id: "branch_fs", type: "send_feishu_message", label: "分支飞书", x: 200, y: -60, config: {} },
+        { id: "branch_nt", type: "notify", label: "分支通知", x: 200, y: 60, config: { message: "b2" } },
+        { id: "join_1", type: "join", label: "汇合", x: 400, y: 0, config: { join: { mode: "all", onBranchError: "fail_fast" } } },
+        { id: "final_nt", type: "notify", label: "终态通知", x: 600, y: 0, config: { message: "final" } },
+      ],
+      edges: [
+        { id: "e1", sourceNodeId: "trigger", sourcePort: "output", targetNodeId: "branch_fs", targetPort: "input" },
+        { id: "e2", sourceNodeId: "trigger", sourcePort: "output", targetNodeId: "branch_nt", targetPort: "input" },
+        { id: "e3", sourceNodeId: "branch_fs", sourcePort: "output", targetNodeId: "join_1", targetPort: "input" },
+        { id: "e4", sourceNodeId: "branch_nt", sourcePort: "output", targetNodeId: "join_1", targetPort: "input" },
+        { id: "e5", sourceNodeId: "join_1", sourcePort: "output", targetNodeId: "final_nt", targetPort: "input" },
+      ],
+    };
+    const wf2 = insertWorkflowWithGraph("wf-crash-parallel-se", "并行副作用崩溃", parallelGraph, folder.id);
+    const runId2 = "wfr-crashed-parallel-se";
+    WorkflowRunRepository.insert({
+      id: runId2,
+      workflowId: wf2.id,
+      status: "running",
+      triggerType: "manual",
+      folderId: folder.id,
+      message: "工作流正在执行",
+      startedAt: now,
+      finishedAt: now,
+      planVersion: 1,
+      resumedFromRunId: null,
+      forkFromStepId: null,
+    });
+    WorkflowStepRunRepository.initialize(runId2, ["branch_fs", "branch_nt", "join_1", "final_nt"]);
+    WorkflowStepRunRepository.markRunning(runId2, "branch_fs", "h-fs");
+    WorkflowStepRunRepository.markRunning(runId2, "branch_nt", "h-nt");
+    WorkflowCheckpointRepository.create({
+      runId: runId2,
+      workflowId: wf2.id,
+      planVersion: 1,
+      event: { type: "manual", folderId: folder.id, timestamp: now },
+      context: { version: 1, data: { trigger: { type: "manual", folderId: folder.id } } },
+      nextStepId: "branch_fs",
+      status: "running",
+      leaseOwner: "workflow-dead-pid-2",
+      leaseExpiresAt: now + 60_000,
+      updatedAt: now,
+      stateJson: JSON.stringify({
+        readyQueue: ["branch_fs", "branch_nt"],
+        edgeStates: { e1: "active", e2: "active", e3: "pending", e4: "pending", e5: "pending" },
+        stepOutputs: { trigger: { version: 1, data: { trigger: { type: "manual", folderId: folder.id } } } },
+      }),
+      leaseEpoch: 1,
+    });
+
+    assert.equal(recoverInterruptedWorkflowRuns(), 2);
+
+    // 验证场景 1 立即续跑成功
+    assert.equal(WorkflowRunRepository.findById(runId1)?.status, "interrupted");
+    assert.equal(WorkflowStepRunRepository.find(runId1, "log_step")?.status, "pending");
+    const resumed1 = await resumeWorkflowRun(runId1);
+    assert.equal(resumed1.status, "success");
+
+    // 验证场景 2 建了两张 T3 审批单，且第一张处理后不提前完成
+    const pending2 = ApprovalRepository.listPending().filter((a) => a.runId === runId2);
+    assert.equal(pending2.length, 2);
+
+    const first = await resolveWorkflowApproval(pending2[0].id, { action: "mark_externally_completed" });
+    assert.equal(first.ok, true);
+    if (first.ok) {
+      assert.equal(first.resumed, false, "仍有另一张待核对审批单时不得提前续跑");
+    }
+    assert.equal(WorkflowCheckpointRepository.find(runId2)?.status, "needs_review");
+    assert.equal(notifyCalls, 0);
+
+    const second = await resolveWorkflowApproval(pending2[1].id, { action: "mark_externally_completed" });
+    assert.equal(second.ok, true);
+    if (second.ok) {
+      assert.equal(second.resumed, true);
+      assert.equal(second.workflowRun?.status, "success");
+    }
+    assert.equal(feishuCalls, 0);
+    assert.equal(notifyCalls, 1, "两张审批均核实完成后应续跑执行 final_nt 一次");
   } finally {
     dispose();
     closeDatabase();
