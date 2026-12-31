@@ -17,7 +17,7 @@ import type {
   ToolProviderKind,
 } from "../../shared/types";
 import { getDb } from "../db/client";
-import { sendFeishuText } from "../integrations/feishuConnector";
+import { sendFeishuText, UncertainIntegrationStateError } from "../integrations/feishuConnector";
 import { McpClientManager } from "../mcp/McpClientManager";
 import { FolderRepository } from "../repositories/folderRepository";
 import { MaterialRepository } from "../repositories/materialRepository";
@@ -1039,13 +1039,11 @@ export class ToolRegistry {
       return this.applyOutputSpillover(result, context);
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        output: { error, errorCode: "TOOL_EXECUTION_ERROR" },
-        outputText: JSON.stringify({ error, errorCode: "TOOL_EXECUTION_ERROR" }),
-        error,
-        errorCode: "TOOL_EXECUTION_ERROR",
-      };
+      const errorCode = err instanceof UncertainIntegrationStateError
+        ? "UNCERTAIN_SIDE_EFFECT"
+        : "TOOL_EXECUTION_ERROR";
+      const output = { error, errorCode };
+      return { ok: false, output, outputText: JSON.stringify(output), error, errorCode };
     }
   }
 }

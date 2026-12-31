@@ -27,33 +27,31 @@ async function jsonRequest(
   init: RequestInit,
   options: { sideEffect?: boolean; idempotent?: boolean } = {},
 ): Promise<FeishuEnvelope> {
-  let response: Response | null = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  let uncertain = false;
+  for (let attempt = 1; ; attempt++) {
+    let response: Response | undefined;
+    let body: FeishuEnvelope | undefined;
     try {
       response = await fetch(url, init);
-    } catch (error) {
-      if (options.idempotent && attempt < 2) continue;
-      if (options.sideEffect) {
-        throw new UncertainIntegrationStateError(`飞书请求中断，无法确认消息是否已发送：${error instanceof Error ? error.message : String(error)}`);
-      }
-      throw new Error(`飞书连接失败：${error instanceof Error ? error.message : String(error)}`);
+      body = await response.json() as FeishuEnvelope;
+    } catch {
+      // 连接中断、读取失败和无效 JSON 均不能证明消息没有送达。
     }
-    if (response.status >= 500 && options.idempotent && attempt < 2) continue;
+    const code = body?.code ?? body?.StatusCode;
+    const status = response?.status;
+    const rejected = (typeof code === "number" && code !== 0) ||
+      (status >= 400 && status < 500 && status !== 408);
+    if (rejected) {
+      if (uncertain) break; // 本次明确拒绝不能排除前一次已送达。
+      throw new Error(`飞书接口失败（HTTP ${status} / ${code ?? "unknown"}）：${body?.msg || body?.StatusMessage || "请求被拒绝"}`);
+    }
+    if (response?.ok && code === 0) return body;
+    uncertain = Boolean(options.sideEffect);
+    if (options.idempotent && attempt < 3) continue;
+    if (!uncertain) throw new Error(`飞书请求未收到有效响应（${status ? `HTTP ${status}` : "连接中断"}）`);
     break;
   }
-  if (!response) throw new Error("飞书连接失败");
-  const text = await response.text();
-  let body: FeishuEnvelope;
-  try {
-    body = text ? JSON.parse(text) as FeishuEnvelope : {};
-  } catch {
-    throw new Error(`飞书返回了无法识别的响应（HTTP ${response.status}）`);
-  }
-  const businessCode = typeof body.code === "number" ? body.code : body.StatusCode;
-  if (!response.ok || (typeof businessCode === "number" && businessCode !== 0)) {
-    throw new Error(`飞书接口失败（HTTP ${response.status} / ${businessCode ?? "unknown"}）：${body.msg || body.StatusMessage || "未知错误"}`);
-  }
-  return body;
+  throw new UncertainIntegrationStateError("飞书未返回有效发送确认，请先核对目标群，确认未送达后才可重试。");
 }
 
 async function tenantToken(adapter: IntegrationAdapter): Promise<string> {
@@ -139,13 +137,13 @@ async function sendFeishuTextInternal(input: {
   const token = await tenantToken(adapter);
   const query = new URLSearchParams({
     receive_id_type: "chat_id",
-    uuid: deriveFeishuIdempotencyUuid(input.idempotencyKey),
   });
   const response = await jsonRequest(`${FEISHU_BASE_URL}/im/v1/messages?${query.toString()}`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       receive_id: target.id,
+      uuid: deriveFeishuIdempotencyUuid(input.idempotencyKey),
       msg_type: "text",
       content: JSON.stringify({ text }),
     }),

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { createTestWebhook, deliveryCases } from "./feishuFixture";
 import { closeDatabase, getDb, initDatabase } from "../src/core/db/client";
 import { migrateDatabase } from "../src/core/db/migrate";
 import {
@@ -809,6 +810,61 @@ test("步骤感知崩溃恢复：运行中 T2 升级为 T3 UNCERTAIN_SIDE_EFFECT
   }
 });
 
+for (const scenario of deliveryCases) {
+  test(`Agent Webhook ${scenario.name}：审批、对账与恢复`, async (t) => {
+    initDatabase({ dbPath: ":memory:" });
+    migrateDatabase();
+    const queue = new AgentRunQueue(runAgentOnce);
+    t.after(() => { queue.stop(); closeDatabase(); });
+    const folder = createFolder({
+      name: "对账", category: "ops", priority: "high", deadline: null, agentEnabled: true,
+    });
+    const args = createTestWebhook();
+    let sends = 0;
+    t.mock.method(globalThis, "fetch", async () =>
+      ++sends === 1 ? scenario.response() : Response.json({ StatusCode: 0 }));
+    const scripted = createScriptedLlm([
+      () => ({ toolCalls: [{
+        id: "send", type: "function",
+        function: { name: "builtin__feishu_send", arguments: JSON.stringify(args) },
+      }] }),
+      () => ({ content: "结束" }),
+    ]);
+    queue.configure(() => ({ config: TEST_MODEL_CONFIG, options: { streamLlm: scripted.streamLlm } }));
+    const { run } = queue.enqueue({ folderId: folder.id, source: "manual" });
+    await waitUntil(() => ApprovalRepository.listPending().length === 1);
+    const initial = ApprovalRepository.listPending()[0];
+    assert.equal(sends, 0);
+    assert.ok((await queue.resolveApproval(initial.id, { action: "approve" })).ok);
+    await waitUntil(() => sends > 0 && AgentRunRepository.getById(run.id)?.status !== "running");
+    const step = () => AgentRunStepRepository.getById(initial.stepId)!;
+    assert.equal(sends, 1);
+    if (scenario.outcome === "unknown") {
+      assert.equal(AgentRunRepository.getById(run.id)?.status, "waiting_approval");
+      assert.equal(AgentRunRepository.hasLockForKey(run.lockKey), false);
+      assert.equal(step().status, "waiting_approval");
+      assert.equal(scripted.getCallCount(), 1);
+      AgentRunRepository.recoverInterruptedRuns();
+      const pending = ApprovalRepository.listPending();
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0].riskTier, "T3");
+      assert.equal(pending[0].idempotencyKey, initial.idempotencyKey);
+      const retry = scenario.name === "断连";
+      assert.ok((await queue.resolveApproval(pending[0].id, {
+        action: retry ? "approve" : "mark_externally_completed",
+      })).ok);
+      await waitUntil(() => AgentRunRepository.getById(run.id)?.status === "succeeded");
+      assert.equal(sends, retry ? 2 : 1);
+      assert.match(step().outputJson!, retry ? /"sent":true/ : /markedExternallyCompleted/);
+    } else {
+      assert.equal(step().status, scenario.outcome === "sent" ? "succeeded" : "failed");
+      assert.equal(JSON.parse(step().outputJson!).sent === true, scenario.outcome === "sent");
+    }
+    assert.equal(ApprovalRepository.listPending().length, 0);
+    assert.equal(scripted.getCallCount(), 2);
+  });
+}
+
 test("Feishu sha256 幂等键防截断碰撞 + McpClientManager env 白名单清洗与风险分级", async () => {
   initDatabase({ dbPath: ":memory:" });
   migrateDatabase();
@@ -824,7 +880,7 @@ test("Feishu sha256 幂等键防截断碰撞 + McpClientManager env 白名单清
     assert.match(uuidA, /^[0-9a-f]{40}$/);
     assert.notEqual(uuidA, uuidB);
 
-    // 验证 feishu_app 实际请求 URL 携带 sha256 派生的 uuid
+    // 同一逻辑发送即使响应丢失也要在请求体中复用 uuid。
     const feishuApp = createIntegration({
       name: "自建应用机器人",
       type: "chat",
@@ -846,25 +902,24 @@ test("Feishu sha256 幂等键防截断碰撞 + McpClientManager env 白名单清
     });
     IntegrationRepository.updateStatus(feishuApp.id, "connected");
 
-    const requestedUrls: string[] = [];
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const s = String(url);
-      requestedUrls.push(s);
-      if (s.includes("tenant_access_token")) {
-        return new Response(JSON.stringify({ code: 0, tenant_access_token: "tok" }), { status: 200 });
+    const requests: { url: URL; uuid: string }[] = [];
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes("tenant_access_token")) {
+        return Response.json({ code: 0, tenant_access_token: "tok" });
       }
-      return new Response(JSON.stringify({ code: 0, data: { message_id: "om_1" } }), { status: 200 });
-    }) as typeof fetch;
+      requests.push({ url: new URL(String(url)), uuid: JSON.parse(String(init?.body)).uuid });
+      if (requests.length < 3) throw new TypeError("connection reset");
+      return Response.json({ code: 0, data: { message_id: "om_1" } });
+    };
 
-    await sendFeishuText({
-      integrationId: feishuApp.id,
-      targetId: "oc_1",
-      text: "hello",
-      idempotencyKey: `${prefix}:step-a`,
-    });
-    const sendUrl = requestedUrls.find((u) => u.includes("/im/v1/messages"));
-    assert.ok(sendUrl);
-    assert.equal(new URL(sendUrl).searchParams.get("uuid"), uuidA);
+    const payload = { integrationId: feishuApp.id, targetId: "oc_1", text: "hello" };
+    await sendFeishuText({ ...payload, idempotencyKey: `${prefix}:step-a` });
+    await sendFeishuText({ ...payload, idempotencyKey: `${prefix}:step-b` });
+    assert.deepEqual(requests.map((r) => r.uuid), [uuidA, uuidA, uuidA, uuidB]);
+    for (const { url } of requests) {
+      assert.equal(url.searchParams.has("uuid"), false);
+      assert.equal(url.searchParams.get("receive_id_type"), "chat_id");
+    }
 
     // 2. McpClientManager env 白名单严格清洗
     const sanitized = buildSanitizedMcpEnv(["GITHUB_TOKEN"], {
