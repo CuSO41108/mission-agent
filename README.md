@@ -102,29 +102,55 @@ flowchart LR
 
 ## Quickstart
 
-### 环境要求
+### Installation · 安装依赖
 
-- **Node.js ≥ 22.13**（使用内置 `node:sqlite`，无需原生编译）
-- Windows 10/11 或 macOS 12+
-
-### 本地运行
+在 Windows 10/11 或 macOS 12+ 上准备 Git、**Node.js ≥ 22.13** 和 npm。项目使用 Node.js 内置的 `node:sqlite`，无需单独安装 SQLite。
 
 ```bash
 git clone https://github.com/CuSO41108/mission-agent.git
 cd mission-agent
 npm ci
-npm run dev
 ```
 
-### 构建并安装为本地命令
+### Local Development · 开发运行
+
+在仓库根目录执行 `npm run dev` 启动桌面应用。只想体验功能，可以直接跳到[首次运行](#first-run)。
+
+### Local Deployment · 安装桌面命令（可选）
+
+如果希望从任意目录启动应用，在仓库根目录构建并安装全局命令。应用在本机运行，无需部署服务端。
 
 ```bash
 npm run build
 npm install -g .
+mission-console --version
 mission-console
 ```
 
-安装后可直接执行 `mission-console`（支持 `--check-update` / `--update`）；关闭主窗口后常驻托盘，使用 **Ctrl+Alt+Space**（macOS：**Option+Space**）唤起。在 **设置** 中配置任意 OpenAI 兼容模型接口（如 DeepSeek、Qwen、Ollama 等）即可运行。
+看到版本号后，最后一条命令会打开桌面窗口。全局命令默认链接到当前源码目录，请保留该目录和依赖。关闭窗口后应用仍在托盘运行，按 **Ctrl+Alt+Space**（macOS 为 **Option+Space**）可再次唤起。
+
+<a id="first-run"></a>
+
+### Configuration · 首次运行
+
+1. 打开 **设置 → 模型配置**，填写服务商提供的 **API Key**、**模型** ID 和 **Base URL**。例如，界面中的 DeepSeek 示例使用 `deepseek-chat` 和 `https://api.deepseek.com`。应用会补齐请求路径，无需填写 `/chat/completions`。
+2. 点击 **测试连接**。应用会保存配置并向模型发送一次真实请求，成功后显示模型名和回复片段。
+3. 新建一个测试任务舱，保持「进行中」状态，暂不添加待办。在 **Agent 托管** 中开启托管，确认已授予读取权限，点击 **立即执行托管巡检**。看到「最近执行成功」后，到时间线查看记录。体验完成后可关闭托管，停止自动调度。
+
+### Updates & Uninstall · 更新与卸载
+
+先从托盘菜单选择 **退出**。从源码安装的用户可在仓库根目录更新：
+
+```bash
+git pull --ff-only
+npm ci
+npm run build
+npm install -g .
+```
+
+如果只用开发模式，执行前两条命令后运行 `npm run dev` 即可。`mission-console --check-update` 和 `mission-console --update` 面向 [GitHub Releases](https://github.com/CuSO41108/mission-agent/releases)，不会跟踪 `main` 分支的每次提交。
+
+用 `npm uninstall -g mission-console` 卸载全局命令。任务数据库 `mission.db` 和配置文件 `config.yaml` 保存在 Electron 的 `userData` 目录中，卸载命令会保留这些数据。
 
 ---
 
