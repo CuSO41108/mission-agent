@@ -16,6 +16,7 @@ import type {
   McpToolInfo,
   ToolAnnotations,
 } from "../../shared/types";
+import { withDeadline } from "../deadline";
 import { McpServerRepository } from "../repositories/mcpServerRepository";
 
 export const BASE_SAFE_ENV_KEYS = [
@@ -68,7 +69,7 @@ export interface McpClientLike {
   callTool(params: {
     name: string;
     arguments?: Record<string, unknown>;
-  }): Promise<{
+  }, resultSchema?: undefined, options?: { signal: AbortSignal }): Promise<{
     content?: unknown[];
     structuredContent?: unknown;
     isError?: boolean;
@@ -479,6 +480,7 @@ export class McpClientManager {
     rawToolName: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
+    onExternalDispatch?: () => void,
   ): Promise<{
     ok: boolean;
     content: unknown[];
@@ -494,37 +496,15 @@ export class McpClientManager {
       throw new Error("MCP 工具调用已取消");
     }
 
-    const session = await this.ensureConnected(server);
-    this.scheduleIdleShutdown(session);
-
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        reject(new Error(`MCP 工具 ${rawToolName} 调用超时（${this.callTimeoutMs}ms）`));
-      }, this.callTimeoutMs);
-      timer.unref?.();
-    });
-
-    const abortPromise = signal
-      ? new Promise<never>((_resolve, reject) => {
-          const onAbort = () => reject(new Error("MCP 工具调用已取消"));
-          if (signal.aborted) onAbort();
-          else signal.addEventListener("abort", onAbort, { once: true });
-        })
-      : null;
-
-    try {
-      const racers: Array<Promise<unknown>> = [
-        session.client.callTool({ name: rawToolName, arguments: args }),
-        timeoutPromise,
-      ];
-      if (abortPromise) racers.push(abortPromise);
-
-      const raw = (await Promise.race(racers)) as {
-        content?: unknown[];
-        structuredContent?: unknown;
-        isError?: boolean;
-      };
+    return withDeadline(signal, this.callTimeoutMs, async (callSignal) => {
+      const session = await this.ensureConnected(server);
+      callSignal.throwIfAborted();
+      this.scheduleIdleShutdown(session);
+      onExternalDispatch?.();
+      const raw = await session.client.callTool(
+        { name: rawToolName, arguments: args }, undefined, { signal: callSignal },
+      );
+      callSignal.throwIfAborted();
       this.scheduleIdleShutdown(session);
 
       const content = Array.isArray(raw.content) ? raw.content : [];
@@ -551,9 +531,7 @@ export class McpClientManager {
         text,
         isError: raw.isError,
       };
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    });
   }
 
   /**

@@ -17,6 +17,7 @@ import type {
   ToolProviderKind,
 } from "../../shared/types";
 import { getDb } from "../db/client";
+import { DEFAULT_TOOL_TIMEOUT_MS, OperationTimeoutError, withDeadline } from "../deadline";
 import { sendFeishuText, UncertainIntegrationStateError } from "../integrations/feishuConnector";
 import { McpClientManager } from "../mcp/McpClientManager";
 import { FolderRepository } from "../repositories/folderRepository";
@@ -51,6 +52,8 @@ export interface ToolExecutionContext {
   stateRoot?: string;
   idempotencyKey: string;
   signal?: AbortSignal;
+  timeoutMs?: number;
+  onExternalDispatch?: () => void;
   notify?: (payload: { title: string; body: string; folderId: string }) => void;
 }
 
@@ -716,6 +719,9 @@ export class BuiltinToolProvider implements ToolProvider {
           targetId,
           text,
           idempotencyKey: context.idempotencyKey,
+          signal: context.signal,
+          timeoutMs: context.timeoutMs,
+          onExternalDispatch: context.onExternalDispatch,
         });
         const payload = {
           sent: true,
@@ -818,6 +824,7 @@ export class McpToolProvider implements ToolProvider {
       binding.rawToolName,
       args,
       context.signal,
+      context.onExternalDispatch,
     );
 
     const wrapped =
@@ -996,7 +1003,33 @@ export class ToolRegistry {
     rawArgs: unknown,
     context: ToolExecutionContext,
   ): Promise<ToolExecutionResult> {
+    let dispatched = false;
+    try {
+      return await withDeadline(context.signal, context.timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS, (signal) =>
+        this.executeWithinDeadline(toolName, rawArgs, {
+          ...context, signal, onExternalDispatch: () => { dispatched = true; },
+        }));
+    } catch (err) {
+      const timedOut = err instanceof OperationTimeoutError;
+      const cancelled = context.signal?.aborted;
+      const uncertain = err instanceof UncertainIntegrationStateError || (dispatched && (timedOut || cancelled));
+      const reason = cancelled ? "工具调用已取消" : err instanceof Error ? err.message : String(err);
+      const error = uncertain && (timedOut || cancelled)
+        ? `${reason}，外部请求已发出，请先核对执行结果。` : reason;
+      const errorCode = uncertain ? "UNCERTAIN_SIDE_EFFECT" : cancelled ? "RUN_CANCELLED"
+        : timedOut ? "TOOL_TIMEOUT" : "TOOL_EXECUTION_ERROR";
+      const output = { error, errorCode };
+      return { ok: false, output, outputText: JSON.stringify(output), error, errorCode };
+    }
+  }
+
+  private async executeWithinDeadline(
+    toolName: string,
+    rawArgs: unknown,
+    context: ToolExecutionContext,
+  ): Promise<ToolExecutionResult> {
     const resolved = await this.getTool(toolName, { folderId: context.folderId });
+    context.signal.throwIfAborted();
     if (!resolved) {
       const error = `工具不存在：${toolName}`;
       return {
@@ -1030,21 +1063,15 @@ export class ToolRegistry {
       };
     }
 
-    try {
-      const result = await resolved.provider.executeTool(
-        toolName,
-        rawArgs as Record<string, unknown>,
-        context,
-      );
-      return this.applyOutputSpillover(result, context);
-    } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      const errorCode = err instanceof UncertainIntegrationStateError
-        ? "UNCERTAIN_SIDE_EFFECT"
-        : "TOOL_EXECUTION_ERROR";
-      const output = { error, errorCode };
-      return { ok: false, output, outputText: JSON.stringify(output), error, errorCode };
-    }
+    const { riskTier } = resolved.definition;
+    const external = riskTier === "T2" || riskTier === "T3";
+    const result = await resolved.provider.executeTool(
+      toolName,
+      rawArgs as Record<string, unknown>,
+      external ? context : { ...context, onExternalDispatch: undefined },
+    );
+    context.signal.throwIfAborted();
+    return this.applyOutputSpillover(result, context);
   }
 }
 

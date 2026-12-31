@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -14,6 +15,7 @@ import {
 } from "../src/core/config/deepseekClient";
 import {
   deriveFeishuIdempotencyUuid,
+  UncertainIntegrationStateError,
   sendFeishuText,
 } from "../src/core/integrations/feishuConnector";
 import {
@@ -810,6 +812,167 @@ test("步骤感知崩溃恢复：运行中 T2 升级为 T3 UNCERTAIN_SIDE_EFFECT
   }
 });
 
+function createTestApp() {
+  const feishuApp = createIntegration({
+    name: "自建应用机器人",
+    type: "chat",
+    description: "测试 sha256 uuid",
+    config: {
+      provider: "Feishu",
+      account: "",
+      endpoint: "https://open.feishu.cn",
+      imapHost: "",
+      imapPort: null,
+      smtpHost: "",
+      smtpPort: null,
+      webhookUrl: "",
+      authType: "oauth2",
+      mode: "feishu_app",
+      targets: [{ id: "oc_1", name: "产品群", kind: "chat" }],
+    },
+    secrets: { clientId: "cli_123", clientSecret: "sec_456" },
+  });
+  IntegrationRepository.updateStatus(feishuApp.id, "connected");
+  return feishuApp;
+}
+
+test("飞书发送前取消、令牌获取中取消和重试等待超时", async (t) => {
+  initDatabase({ dbPath: ":memory:" });
+  migrateDatabase();
+  t.after(closeDatabase);
+  const input = {
+    integrationId: createTestApp().id, targetId: "oc_1", text: "测试", idempotencyKey: "send-1",
+  };
+  let tokens = 0;
+  let sends = 0;
+  const controller = new AbortController();
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (String(url).includes("tenant_access_token")) {
+      tokens++;
+      if (tokens === 1) {
+        controller.abort();
+        assert.equal(init.signal.aborted, true);
+      }
+      return Response.json({ code: 0, tenant_access_token: "tok" });
+    }
+    sends++;
+    throw new TypeError("connection reset");
+  });
+  await assert.rejects(sendFeishuText({ ...input, signal: AbortSignal.abort() }), { name: "AbortError" });
+  assert.equal(tokens, 0);
+  await assert.rejects(sendFeishuText({ ...input, signal: controller.signal }), { name: "AbortError" });
+  assert.equal(sends, 0);
+  await assert.rejects(sendFeishuText({ ...input, timeoutMs: 50 }), UncertainIntegrationStateError);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(tokens, 2);
+  assert.equal(sends, 1, "超时后不能继续重试");
+});
+
+for (const mode of ["tool", "wall", "cancel"] as const) {
+  test(`工具截止时间 ${mode}：只读工具退出，释放队列并忽略迟到结果`, async (t) => {
+    initDatabase({ dbPath: ":memory:" });
+    migrateDatabase();
+    const queue = new AgentRunQueue();
+    t.after(() => { queue.stop(); closeDatabase(); });
+    const makeFolder = (name: string) => createFolder({
+      name, category: "ops", priority: "high", deadline: null, agentEnabled: true,
+    });
+    const first = makeFolder("慢工具");
+    const next = makeFolder("后续任务");
+    let pendingSignal: AbortSignal | undefined;
+    let finish: () => void;
+    const late = new Promise<void>((resolve) => { finish = resolve; });
+    const registry = new ToolRegistry([{
+      kind: "builtin",
+      listTools: () => new BuiltinToolProvider().listTools(),
+      async executeTool(_name, _args, context) {
+        pendingSignal = context.signal;
+        await late; // 模拟无法取消的第三方调用
+        return { ok: true, output: {}, outputText: "late" };
+      },
+    }]);
+    const scripted = createScriptedLlm([
+      () => ({ toolCalls: [{
+        id: "read", type: "function", function: { name: "builtin__folder_overview", arguments: "{}" },
+      }] }),
+      () => ({ content: "已完成" }),
+    ]);
+    queue.configure(() => ({ config: TEST_MODEL_CONFIG, options: {
+      toolRegistry: registry, streamLlm: scripted.streamLlm,
+      toolTimeoutMs: mode === "tool" ? 100 : 5_000,
+      maxWallTimeMs: mode === "wall" ? 150 : 5_000,
+    } }));
+    const { run } = queue.enqueue({ folderId: first.id, source: "manual" });
+    const queued = queue.enqueue({ folderId: next.id, source: "manual" }).run;
+    await waitUntil(() => Boolean(pendingSignal));
+    assert.equal(AgentRunRepository.getById(queued.id)?.status, "queued");
+    if (mode === "cancel") queue.cancel(run.id);
+    await waitUntil(() => AgentRunRepository.getById(queued.id)?.status === "succeeded");
+    assert.equal(pendingSignal.aborted, true);
+    assert.equal(AgentRunRepository.hasLockForKey(run.lockKey), false);
+    assert.equal(AgentRunRepository.getById(run.id)?.errorCode,
+      mode === "cancel" ? "USER_CANCELLED" : mode === "wall" ? "WALL_TIME_EXCEEDED" : "TOOL_TIMEOUT");
+    const step = AgentRunStepRepository.listByRun(run.id).find((s) => s.toolName === "builtin__folder_overview")!;
+    assert.ok(step.latencyMs >= 0);
+    assert.equal(JSON.parse(step.outputJson!).errorCode, mode === "cancel" ? "RUN_CANCELLED" : "TOOL_TIMEOUT");
+    finish();
+    await new Promise(setImmediate);
+    assert.deepEqual(AgentRunStepRepository.getById(step.id), step);
+  });
+}
+
+for (const [phase, cancel] of [["headers", false], ["body", true], ["body", false]] as const) {
+  test(`Webhook 截止时间 ${phase} ${cancel ? "取消" : "超时"}：中断真实 HTTP 等待并暂停对账`, async (t) => {
+    initDatabase({ dbPath: ":memory:" });
+    migrateDatabase();
+    const queue = new AgentRunQueue();
+    let received = 0;
+    let closed = false;
+    const server = createServer((req, res) => {
+      received++;
+      req.resume();
+      res.on("close", () => { closed = true; });
+      if (phase === "body") res.write('{"code":');
+    });
+    t.after(() => {
+      queue.stop();
+      server.closeAllConnections();
+      server.close();
+      closeDatabase();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const realFetch = globalThis.fetch;
+    t.mock.method(globalThis, "fetch", (_url, init) =>
+      realFetch(`http://127.0.0.1:${address.port}`, init));
+    const folder = createFolder({
+      name: "慢请求", category: "ops", priority: "high", deadline: null, agentEnabled: true,
+    });
+    const args = createTestWebhook();
+    const scripted = createScriptedLlm([() => ({ toolCalls: [{
+      id: "slow", type: "function",
+      function: { name: "builtin__feishu_send", arguments: JSON.stringify(args) },
+    }] })]);
+    queue.configure(() => ({ config: TEST_MODEL_CONFIG, options: {
+      streamLlm: scripted.streamLlm, toolTimeoutMs: cancel ? 5_000 : 400,
+    } }));
+    const { run } = queue.enqueue({ folderId: folder.id, source: "manual" });
+    await waitUntil(() => ApprovalRepository.listPending().length === 1);
+    const initial = ApprovalRepository.listPending()[0];
+    assert.ok((await queue.resolveApproval(initial.id, { action: "approve" })).ok);
+    await waitUntil(() => received > 0);
+    if (cancel) queue.cancel(run.id);
+    await waitUntil(() => closed && AgentRunRepository.getById(run.id)?.status === "waiting_approval");
+    assert.equal(AgentRunRepository.hasLockForKey(run.lockKey), false);
+    assert.equal(received, 1);
+    assert.deepEqual(ApprovalRepository.listPending().map((a) => a.riskTier), ["T3"]);
+    const step = AgentRunStepRepository.getById(initial.stepId)!;
+    assert.match(step.error!, cancel ? /取消/ : /超时/);
+    assert.equal(scripted.getCallCount(), 1);
+  });
+}
+
 for (const scenario of deliveryCases) {
   test(`Agent Webhook ${scenario.name}：审批、对账与恢复`, async (t) => {
     initDatabase({ dbPath: ":memory:" });
@@ -881,26 +1044,7 @@ test("Feishu sha256 幂等键防截断碰撞 + McpClientManager env 白名单清
     assert.notEqual(uuidA, uuidB);
 
     // 同一逻辑发送即使响应丢失也要在请求体中复用 uuid。
-    const feishuApp = createIntegration({
-      name: "自建应用机器人",
-      type: "chat",
-      description: "测试 sha256 uuid",
-      config: {
-        provider: "Feishu",
-        account: "",
-        endpoint: "https://open.feishu.cn",
-        imapHost: "",
-        imapPort: null,
-        smtpHost: "",
-        smtpPort: null,
-        webhookUrl: "",
-        authType: "oauth2",
-        mode: "feishu_app",
-        targets: [{ id: "oc_1", name: "产品群", kind: "chat" }],
-      },
-      secrets: { clientId: "cli_123", clientSecret: "sec_456" },
-    });
-    IntegrationRepository.updateStatus(feishuApp.id, "connected");
+    const feishuApp = createTestApp();
 
     const requests: { url: URL; uuid: string }[] = [];
     globalThis.fetch = async (url, init) => {

@@ -19,6 +19,7 @@ import {
   type ChatOptions,
   type ChatResult,
 } from "../config/deepseekClient";
+import { DEFAULT_TOOL_TIMEOUT_MS } from "../deadline";
 import { AgentRunRepository } from "../repositories/agentRunRepository";
 import { AgentRunStepRepository } from "../repositories/agentRunStepRepository";
 import {
@@ -70,6 +71,7 @@ export interface AgentLoopInput {
   maxToolCallsPerStep?: number;
   maxTokenBudget?: number;
   maxWallTimeMs?: number;
+  toolTimeoutMs?: number;
   /** 若提供，则只暴露指定工具子集（或空数组表示纯文本流式对话）。 */
   allowedToolNames?: string[];
   emitRuntimeEvent?: (event: RuntimeEvent) => void;
@@ -347,6 +349,10 @@ export async function runAgentLoop(
     input.maxToolCallsPerStep ?? DEFAULT_MAX_TOOL_CALLS_PER_STEP;
   const maxTokenBudget = input.maxTokenBudget ?? DEFAULT_MAX_TOKEN_BUDGET;
   const maxWallTimeMs = input.maxWallTimeMs ?? DEFAULT_MAX_WALL_TIME_MS;
+  const deadline = wallStart + maxWallTimeMs;
+  const toolTimeoutMs = input.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
+  let timedOutTool: string | undefined;
+  const stopped = () => input.signal?.aborted || timedOutTool || Date.now() >= deadline;
   const registry = input.toolRegistry ?? createDefaultToolRegistry();
   const streamFn = input.streamLlm ?? chatStream;
 
@@ -630,7 +636,9 @@ export async function runAgentLoop(
       step.idempotencyKey ??
       makeStepIdempotencyKey(input.runId, step.stepIndex, toolCallId);
 
+    const remainingMs = Math.max(0, deadline - Date.now());
     const execResult = await registry.executeTool(toolName, args, {
+      timeoutMs: Math.min(toolTimeoutMs, remainingMs),
       folderId: input.folderId,
       runId: input.runId,
       stepId: step.id,
@@ -645,6 +653,7 @@ export async function runAgentLoop(
 
     const finishedAt = Date.now();
     const latencyMs = finishedAt - startedAt;
+    if (execResult.errorCode === "TOOL_TIMEOUT") timedOutTool = toolName;
     if (execResult.errorCode === "UNCERTAIN_SIDE_EFFECT") {
       const approval = pauseTool(step, args, {
         error: execResult.error ?? "请人工核对外部执行结果",
@@ -780,7 +789,7 @@ export async function runAgentLoop(
 
     // 2. T1 本地写入串行执行
     for (const step of t1Steps) {
-      if (input.signal?.aborted) break;
+      if (stopped()) break;
       const res = await executeSingleToolStep(step);
       messageBySubIndex.set(step.subIndex, res.toolMessage);
       if (res.loopHardAbort) {
@@ -802,6 +811,7 @@ export async function runAgentLoop(
 
     // 3. T2/T3 审批闸门处理
     for (const step of gatedSteps) {
+      if (stopped()) break;
       const toolName = step.toolName ?? "unknown_tool";
       const toolCallId = step.toolCallId ?? step.id;
       const riskTier: "T2" | "T3" = step.riskTier === "T3" ? "T3" : "T2";
@@ -942,7 +952,8 @@ export async function runAgentLoop(
       };
     }
 
-    if (Date.now() - wallStart > maxWallTimeMs) {
+    const wallExpired = Date.now() >= deadline;
+    if (wallExpired || timedOutTool) {
       return {
         status: "failed",
         content: "",
@@ -951,8 +962,9 @@ export async function runAgentLoop(
         estimatedCostUsd,
         stepsExecuted,
         artifactPaths: state.artifactPaths,
-        error: `Agent 执行超过最大时长限制（${maxWallTimeMs}ms）`,
-        errorCode: "WALL_TIME_EXCEEDED",
+        error: wallExpired ? `Agent 执行超过最大时长限制（${maxWallTimeMs}ms）`
+          : `工具 ${timedOutTool} 调用超时（${toolTimeoutMs}ms）`,
+        errorCode: wallExpired ? "WALL_TIME_EXCEEDED" : "TOOL_TIMEOUT",
       };
     }
 

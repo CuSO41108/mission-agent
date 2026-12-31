@@ -70,6 +70,7 @@ export interface AgentRunOptions {
   maxToolCallsPerStep?: number;
   maxTokenBudget?: number;
   maxWallTimeMs?: number;
+  toolTimeoutMs?: number;
   streamLlm?: LlmStreamFn;
   /** Phase 2：提供后 AgentLoop 的 LLM 流式回合经 ModelRouter 路由（熔断/降级/预算/账本）。 */
   modelRouter?: AgentModelRouter;
@@ -400,6 +401,7 @@ export async function runAgentOnce(
         maxToolCallsPerStep: options.maxToolCallsPerStep,
         maxTokenBudget: options.maxTokenBudget,
         maxWallTimeMs: options.maxWallTimeMs,
+        toolTimeoutMs: options.toolTimeoutMs,
         emitRuntimeEvent: options.emitRuntimeEvent,
         notify: options.notify,
         streamLlm: options.streamLlm,
