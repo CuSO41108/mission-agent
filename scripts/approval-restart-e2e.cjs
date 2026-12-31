@@ -11,11 +11,15 @@ if (!process.versions.electron) {
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.ELECTRON_RENDERER_URL;
   for (const phase of ["start", "resume"]) {
+    console.log(`[approval-e2e] Starting ${phase}`);
     const run = spawnSync(require("electron"), [__filename, dir, phase], {
       stdio: "inherit", timeout: 50000,
       env,
     });
-    if (run.status !== 0) process.exit(1);
+    if (run.status !== 0) {
+      console.error(`[approval-e2e] ${phase} failed`, run.error?.message ?? `exit=${run.status} signal=${run.signal}`);
+      process.exit(1);
+    }
   }
 } else {
   const { app, BrowserWindow } = require("electron");
@@ -107,7 +111,7 @@ if (!process.versions.electron) {
       assert.equal(folder.timeline.filter(t=>t.action==="e2e-downstream").length, 1);
       assert.equal(sends, 1);
     }
-    console.log("PASS", phase);
+    console.log(`[approval-e2e] PASS ${phase} (deliveries=${sends}, downstream=${phase === "start" ? 0 : 1})`);
   }
   exercise().then(() => app.exit(0), err => { console.error(err); app.exit(1); });
 }

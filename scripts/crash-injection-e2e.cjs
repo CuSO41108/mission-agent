@@ -169,6 +169,7 @@ if (!process.versions.electron) {
     function runPhase(phase, expectHardKill) {
       return new Promise((resolve, reject) => {
         activePhase = phase;
+        console.log(`[crash-e2e] Starting ${phase}`);
         killedByInjector = false;
         const child = spawn(electronBin, [__filename, dir, phase], {
           stdio: "inherit",
