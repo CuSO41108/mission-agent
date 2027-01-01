@@ -765,7 +765,7 @@ export class McpToolProvider implements ToolProvider {
   readonly kind: ToolProviderKind = "mcp";
   private readonly toolMap = new Map<
     string,
-    { serverId: string; serverSlug: string; rawToolName: string; trustLevel: McpTrustLevel }
+    { serverId: string; serverSlug: string; rawToolName: string; trustLevel: McpTrustLevel; trustedRead: boolean }
   >();
 
   constructor(private readonly manager: McpClientManager) {}
@@ -780,6 +780,8 @@ export class McpToolProvider implements ToolProvider {
           serverSlug: server.slug,
           rawToolName: tool.name,
           trustLevel: server.trustLevel,
+          trustedRead: server.trustLevel === "trusted" &&
+            tool.annotations?.readOnlyHint === true && tool.annotations.destructiveHint !== true,
         });
         const riskTier = classifyToolRiskTier({
           providerKind: "mcp",
@@ -826,7 +828,7 @@ export class McpToolProvider implements ToolProvider {
       binding.rawToolName,
       args,
       context.signal,
-      context.onExternalDispatch,
+      binding.trustedRead ? undefined : context.onExternalDispatch,
     );
 
     const wrapped =

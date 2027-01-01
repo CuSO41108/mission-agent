@@ -922,6 +922,8 @@ test("MCP 自身的短超时保留实际时长，即使外层工具时限受总�
         connect: async () => undefined, close: async () => undefined,
         listTools: async () => ({ tools: [
           { name: "read", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+          { name: "lookup", inputSchema: { type: "object" }, annotations: { readOnlyHint: true, openWorldHint: true } },
+          { name: "write", inputSchema: { type: "object" }, annotations: { openWorldHint: true } },
         ] }),
         callTool: () => new Promise(() => {}),
       },
@@ -943,6 +945,16 @@ test("MCP 自身的短超时保留实际时长，即使外层工具时限受总�
   assert.ok(result.error?.includes(tools[0].exposedName));
   assert.match(result.error!, /25ms/);
   assert.doesNotMatch(result.error!, /5000ms/);
+
+  // 可信服务的外部查询仍须审批，但超时不需要对账。写操作则必须对账。
+  for (const name of ["lookup", "write"]) {
+    const tool = tools.find((item) => item.name === name)!;
+    assert.equal((await registry.getTool(tool.exposedName))?.definition.riskTier, "T2");
+    const outcome = await registry.executeTool(tool.exposedName, {}, {
+      folderId: folder.id, runId: run.id, stepId: name, stepIndex: 1, idempotencyKey: name,
+    });
+    assert.equal(outcome.errorCode, name === "lookup" ? "TOOL_TIMEOUT" : "UNCERTAIN_SIDE_EFFECT");
+  }
 });
 
 for (const mode of ["tool", "wall", "cancel"] as const) {
