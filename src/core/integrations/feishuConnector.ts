@@ -1,4 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { DEFAULT_TOOL_TIMEOUT_MS, OperationTimeoutError, withDeadline } from "../deadline";
 import type { IntegrationAdapter, IntegrationTarget, WorkflowDataEnvelope } from "../../shared/types";
 import { IntegrationRepository } from "../repositories/integrationRepository";
 import { getIntegrationSecrets, setIntegrationStatus } from "../services/integrationService";
@@ -22,53 +24,77 @@ interface FeishuEnvelope {
 
 export class UncertainIntegrationStateError extends Error {}
 
+interface FeishuRequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  onExternalDispatch?: () => void;
+}
+
+interface FeishuSendInput extends FeishuRequestOptions {
+  integrationId: string;
+  targetId: string;
+  text: string;
+  idempotencyKey: string;
+}
+
 async function jsonRequest(
   url: string,
   init: RequestInit,
-  options: { sideEffect?: boolean; idempotent?: boolean } = {},
+  options: { signal: AbortSignal; onExternalDispatch?: () => void; idempotent: boolean },
 ): Promise<FeishuEnvelope> {
-  let response: Response | null = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  let uncertain = false;
+  for (let attempt = 1; ; attempt++) {
+    options.signal.throwIfAborted();
+    let response: Response | undefined;
+    let body: FeishuEnvelope | undefined;
     try {
-      response = await fetch(url, init);
-    } catch (error) {
-      if (options.idempotent && attempt < 2) continue;
-      if (options.sideEffect) {
-        throw new UncertainIntegrationStateError(`飞书请求中断，无法确认消息是否已发送：${error instanceof Error ? error.message : String(error)}`);
-      }
-      throw new Error(`飞书连接失败：${error instanceof Error ? error.message : String(error)}`);
+      options.onExternalDispatch?.();
+      response = await fetch(url, { ...init, signal: options.signal });
+      body = await response.json() as FeishuEnvelope;
+    } catch {
+      // 连接中断、读取失败和无效 JSON 均不能证明消息没有送达。
     }
-    if (response.status >= 500 && options.idempotent && attempt < 2) continue;
+    options.signal.throwIfAborted();
+    const code = body?.code ?? body?.StatusCode;
+    const status = response?.status;
+    const rejected = (typeof code === "number" && code !== 0) ||
+      (status >= 400 && status < 500 && status !== 408);
+    if (rejected) {
+      if (uncertain) break; // 本次明确拒绝不能排除前一次已送达。
+      throw new Error(`飞书接口失败（HTTP ${status} / ${code ?? "unknown"}）：${body?.msg || body?.StatusMessage || "请求被拒绝"}`);
+    }
+    if (response?.ok && code === 0) return body;
+    uncertain = Boolean(options.onExternalDispatch);
+    if (options.idempotent && attempt < 3) {
+      await delay(100 * attempt, undefined, { signal: options.signal });
+      continue;
+    }
+    if (!uncertain) throw new Error(`飞书请求未收到有效响应（${status ? `HTTP ${status}` : "连接中断"}）`);
     break;
   }
-  if (!response) throw new Error("飞书连接失败");
-  const text = await response.text();
-  let body: FeishuEnvelope;
-  try {
-    body = text ? JSON.parse(text) as FeishuEnvelope : {};
-  } catch {
-    throw new Error(`飞书返回了无法识别的响应（HTTP ${response.status}）`);
-  }
-  const businessCode = typeof body.code === "number" ? body.code : body.StatusCode;
-  if (!response.ok || (typeof businessCode === "number" && businessCode !== 0)) {
-    throw new Error(`飞书接口失败（HTTP ${response.status} / ${businessCode ?? "unknown"}）：${body.msg || body.StatusMessage || "未知错误"}`);
-  }
-  return body;
+  throw new UncertainIntegrationStateError("飞书未返回有效发送确认，请先核对目标群，确认未送达后才可重试。");
 }
 
-async function tenantToken(adapter: IntegrationAdapter): Promise<string> {
+async function tenantToken(adapter: IntegrationAdapter, signal: AbortSignal): Promise<string> {
   const secrets = getIntegrationSecrets(adapter.id);
   if (!secrets.clientId || !secrets.clientSecret) throw new Error("飞书自建应用缺少 App ID 或 App Secret");
   const response = await jsonRequest(`${FEISHU_BASE_URL}/auth/v3/tenant_access_token/internal`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ app_id: secrets.clientId, app_secret: secrets.clientSecret }),
-  }, { idempotent: true });
+  }, { idempotent: true, signal });
   if (!response.tenant_access_token) throw new Error("飞书未返回 tenant access token");
   return response.tenant_access_token;
 }
 
-export async function listFeishuTargets(integrationId: string): Promise<IntegrationTarget[]> {
+export async function listFeishuTargets(
+  integrationId: string, options: FeishuRequestOptions = {},
+): Promise<IntegrationTarget[]> {
+  return withDeadline(options.signal, options.timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
+    (signal) => loadTargets(integrationId, signal));
+}
+
+async function loadTargets(integrationId: string, signal: AbortSignal): Promise<IntegrationTarget[]> {
   const adapter = IntegrationRepository.findById(integrationId);
   if (!adapter) throw new Error("适配器不存在");
   if (adapter.config.mode === "feishu_webhook") {
@@ -77,7 +103,7 @@ export async function listFeishuTargets(integrationId: string): Promise<Integrat
       : [{ id: "webhook", name: adapter.name || "飞书群机器人", kind: "webhook" }];
   }
   if (adapter.config.mode !== "feishu_app") throw new Error("该适配器不是飞书连接器");
-  const token = await tenantToken(adapter);
+  const token = await tenantToken(adapter, signal);
   const targets: IntegrationTarget[] = [];
   let pageToken = "";
   do {
@@ -85,7 +111,7 @@ export async function listFeishuTargets(integrationId: string): Promise<Integrat
     if (pageToken) query.set("page_token", pageToken);
     const response = await jsonRequest(`${FEISHU_BASE_URL}/im/v1/chats?${query.toString()}`, {
       headers: { Authorization: `Bearer ${token}` },
-    }, { idempotent: true });
+    }, { idempotent: true, signal });
     for (const item of response.data?.items ?? []) {
       if (item.chat_id && item.name) targets.push({ id: item.chat_id, name: item.name, kind: "chat" });
     }
@@ -102,12 +128,27 @@ function webhookSignature(secret: string, timestamp: string): string {
   return createHmac("sha256", `${timestamp}\n${secret}`).update("").digest("base64");
 }
 
-async function sendFeishuTextInternal(input: {
-  integrationId: string;
-  targetId: string;
-  text: string;
-  idempotencyKey: string;
-}, requireVerified: boolean): Promise<{ messageId: string | null }> {
+async function sendFeishuTextInternal(input: FeishuSendInput, requireVerified: boolean) {
+  let dispatched = false;
+  const onExternalDispatch = () => {
+    dispatched = true;
+    input.onExternalDispatch?.();
+  };
+  try {
+    return await withDeadline(input.signal, input.timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
+      (signal) => deliver(input, requireVerified, signal, onExternalDispatch));
+  } catch (error) {
+    if (dispatched && (input.signal?.aborted || error instanceof OperationTimeoutError)) {
+      const reason = error instanceof OperationTimeoutError ? "超时" : "取消";
+      throw new UncertainIntegrationStateError(`飞书请求已发出后${reason}，请核对目标群后再决定是否重试。`);
+    }
+    throw error;
+  }
+}
+
+async function deliver(
+  input: FeishuSendInput, requireVerified: boolean, signal: AbortSignal, onExternalDispatch: () => void,
+): Promise<{ messageId: string | null }> {
   const adapter = IntegrationRepository.findById(input.integrationId);
   if (!adapter) throw new Error("飞书适配器不存在或已删除");
   if (requireVerified && adapter.status !== "connected") throw new Error("飞书适配器尚未通过连接测试");
@@ -130,36 +171,31 @@ async function sendFeishuTextInternal(input: {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    }, { sideEffect: true, idempotent: false });
+    }, { signal, onExternalDispatch, idempotent: false });
     IntegrationRepository.recordSuccessfulEvent(adapter.id);
     return { messageId: null };
   }
 
   if (adapter.config.mode !== "feishu_app") throw new Error("该适配器不是飞书连接器");
-  const token = await tenantToken(adapter);
+  const token = await tenantToken(adapter, signal);
   const query = new URLSearchParams({
     receive_id_type: "chat_id",
-    uuid: deriveFeishuIdempotencyUuid(input.idempotencyKey),
   });
   const response = await jsonRequest(`${FEISHU_BASE_URL}/im/v1/messages?${query.toString()}`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       receive_id: target.id,
+      uuid: deriveFeishuIdempotencyUuid(input.idempotencyKey),
       msg_type: "text",
       content: JSON.stringify({ text }),
     }),
-  }, { sideEffect: true, idempotent: true });
+  }, { signal, onExternalDispatch, idempotent: true });
   IntegrationRepository.recordSuccessfulEvent(adapter.id);
   return { messageId: response.data?.message_id ?? null };
 }
 
-export async function sendFeishuText(input: {
-  integrationId: string;
-  targetId: string;
-  text: string;
-  idempotencyKey: string;
-}): Promise<{ messageId: string | null }> {
+export async function sendFeishuText(input: FeishuSendInput): Promise<{ messageId: string | null }> {
   return sendFeishuTextInternal(input, true);
 }
 

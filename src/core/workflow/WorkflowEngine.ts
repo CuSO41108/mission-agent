@@ -529,6 +529,9 @@ async function executeNode(
             idempotencyKey,
           },
         );
+        if (execResult.errorCode === "UNCERTAIN_SIDE_EFFECT") {
+          throw new UncertainIntegrationStateError(execResult.error);
+        }
         if (!execResult.ok) {
           throw new Error(execResult.error || `MCP 工具“${mcpCfg.toolName}”执行失败`);
         }

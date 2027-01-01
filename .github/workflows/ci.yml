@@ -48,3 +48,32 @@ jobs:
 
       - name: 校验发布包
         run: npm run package:check
+
+  recovery:
+    name: 恢复测试 / ${{ matrix.scenario }}
+    runs-on: windows-latest
+    env:
+      npm_config_electron_mirror: https://github.com/electron/electron/releases/download/
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scenario: 待审批时重启并续跑
+            script: test:approval-restart
+          - scenario: 强杀进程后对账
+            script: test:crash-injection
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # npm ci 通过 package.json 的 prepare 脚本构建 Electron 应用。
+      - name: 安装依赖并构建应用
+        run: npm ci
+
+      - name: 运行 ${{ matrix.script }}
+        timeout-minutes: 6
+        run: npm run ${{ matrix.script }}

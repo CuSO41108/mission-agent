@@ -33,7 +33,8 @@ import {
   runWorkflow,
 } from "../src/core/workflow/WorkflowEngine";
 import { extractForkCheckpoint, forkAgentRun } from "../src/core/agent/agentFork";
-import { UncertainIntegrationStateError } from "../src/core/integrations/feishuConnector";
+import { createTestWebhook, deliveryCases } from "./feishuFixture";
+import { sendFeishuText } from "../src/core/integrations/feishuConnector";
 import type { WorkflowGraph, WorkflowRule } from "../src/shared/types";
 
 function insertWorkflowWithGraph(id: string, name: string, graph: WorkflowGraph, folderId: string | null = null): WorkflowRule {
@@ -597,24 +598,27 @@ test("approval_gate 暂停进入 needs_review + 创建审批单并释放租约 +
   }
 });
 
-test("T3 崩溃不确定节点通过 resolveWorkflowApproval(mark_externally_completed) 跳过重发并续跑完成", async () => {
-  initDatabase({ dbPath: ":memory:" });
-  migrateDatabase();
-  let feishuCalls = 0;
-  let notifyCalls = 0;
-  const dispose = registerWorkflowRuntime({
-    runAgent: async () => ({ ok: true }),
-    sendIntegrationMessage: async () => {
-      feishuCalls += 1;
-      throw new UncertainIntegrationStateError("网络在响应前断开");
-    },
-    notify: () => {
-      notifyCalls += 1;
-    },
-    changed: () => undefined,
-  });
+for (const scenario of deliveryCases) {
+  test(`Workflow Webhook ${scenario.name}：对账前禁止下游执行`, async (t) => {
+    initDatabase({ dbPath: ":memory:" });
+    migrateDatabase();
+    const args = createTestWebhook();
+    let sends = 0;
+    let notifyCalls = 0;
+    t.mock.method(globalThis, "fetch", async () =>
+      ++sends === 1 ? scenario.response() : Response.json({ StatusCode: 0 }));
+    const dispose = registerWorkflowRuntime({
+      runAgent: async () => ({ ok: true }),
+      sendIntegrationMessage: async ({ idempotencyKey }) => {
+        await sendFeishuText({ ...args, idempotencyKey });
+        return { integrationId: args.integrationId, targetId: args.targetId,
+          messageLength: args.text.length, messageHash: "mock" };
+      },
+      notify: () => { notifyCalls += 1; },
+      changed: () => undefined,
+    });
+    t.after(() => { dispose(); closeDatabase(); });
 
-  try {
     const graph: WorkflowGraph = {
       schemaVersion: 2,
       nodes: [
@@ -628,31 +632,29 @@ test("T3 崩溃不确定节点通过 resolveWorkflowApproval(mark_externally_com
       ],
     };
     const wf = insertWorkflowWithGraph("wf-t3-uncertain", "T3 崩溃对账", graph);
-    const failed = await runWorkflow(wf.id, { type: "manual", folderId: null, timestamp: Date.now() });
-    assert.equal(failed.status, "failed");
-    assert.equal(feishuCalls, 1);
-    assert.equal(notifyCalls, 0);
-
-    const pending = ApprovalRepository.listPending();
-    assert.equal(pending.length, 1);
-    assert.equal(pending[0].riskTier, "T3");
-    assert.equal(pending[0].reasonCode, "UNCERTAIN_SIDE_EFFECT_ON_CRASH");
-
-    const resolved = await resolveWorkflowApproval(pending[0].id, {
-      action: "mark_externally_completed",
-      decisionNote: "已在飞书群核对送达",
-    });
-    assert.equal(resolved.ok, true);
-    if (resolved.ok) {
+    const run = await runWorkflow(wf.id, { type: "manual", folderId: null, timestamp: Date.now() });
+    assert.equal(run.status, scenario.outcome === "sent" ? "success" : "failed");
+    assert.equal(sends, 1);
+    assert.equal(notifyCalls, scenario.outcome === "sent" ? 1 : 0);
+    if (scenario.outcome === "unknown") {
+      recoverInterruptedWorkflowRuns();
+      const pending = ApprovalRepository.listPending();
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0].riskTier, "T3");
+      assert.equal(pending[0].reasonCode, "UNCERTAIN_SIDE_EFFECT_ON_CRASH");
+      await assert.rejects(resumeWorkflowRun(run.id), /等待人工/);
+      const retry = scenario.name === "断连";
+      const resolved = await resolveWorkflowApproval(pending[0].id, {
+        action: retry ? "approve" : "mark_externally_completed",
+      });
+      assert.ok(resolved.ok);
       assert.equal(resolved.workflowRun?.status, "success");
+      assert.equal(sends, retry ? 2 : 1);
+      assert.equal(notifyCalls, 1);
     }
-    assert.equal(feishuCalls, 1, "标记外部完成后不得重复发送飞书");
-    assert.equal(notifyCalls, 1, "下游通知应正常续跑执行");
-  } finally {
-    dispose();
-    closeDatabase();
-  }
-});
+    assert.equal(ApprovalRepository.listPending().length, 0);
+  });
+}
 
 test("Time-Travel Fork (forkWorkflowRun)：零成本复用上游步骤 + dryRunSideEffects 拦截外部副作用", async () => {
   initDatabase({ dbPath: ":memory:" });

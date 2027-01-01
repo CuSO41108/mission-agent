@@ -342,6 +342,7 @@ export const AgentRunRepository = {
     runId: string,
     checkpointStepIndex: number,
     summary?: string | null,
+    withinTransaction?: () => void,
   ): AgentRunRecord | null {
     const db = getDb();
     db.exec("BEGIN IMMEDIATE;");
@@ -354,6 +355,10 @@ export const AgentRunRepository = {
             lease_owner = NULL
         WHERE id = ? AND status = 'running';
       `).run(checkpointStepIndex, summary ?? null, runId);
+      if (withinTransaction) {
+        if (!updated.changes) throw new Error("运行已不处于执行中，无法暂停审批");
+        withinTransaction();
+      }
       db.prepare("DELETE FROM agent_resource_locks WHERE run_id = ?;").run(runId);
       const row = db
         .prepare("SELECT * FROM agent_runs WHERE id = ?;")

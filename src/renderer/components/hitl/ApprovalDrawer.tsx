@@ -84,7 +84,7 @@ function ApprovalCard({ approval }: ApprovalCardProps) {
   const validation = useMemo(() => validateArgsJson(argsDraft), [argsDraft]);
   const argsModified = argsDraft.trim() !== initialFormatted.trim();
   const isT3 = approval.riskTier === "T3";
-  const isCrashUncertain = approval.reasonCode === "UNCERTAIN_SIDE_EFFECT_ON_CRASH";
+  const needsReconciliation = approval.reasonCode === "UNCERTAIN_SIDE_EFFECT_ON_CRASH";
   const isBudgetExceeded = approval.reasonCode === "BUDGET_EXCEEDED";
 
   const handleApprove = async () => {
@@ -161,20 +161,20 @@ function ApprovalCard({ approval }: ApprovalCardProps) {
       </div>
 
       {/* Dedicated Reason Code Callout */}
-      {isCrashUncertain && (
+      {needsReconciliation && (
         <div className="rounded border border-coral/40 bg-coral/8 px-3 py-2.5 flex items-start gap-2.5">
           <AlertTriangle className="w-4 h-4 text-coral shrink-0 mt-0.5" />
           <div className="min-w-0 space-y-1">
             <p className="text-[11px] font-semibold text-coral">
               {t(
-                "崩溃对账告警 · UNCERTAIN_SIDE_EFFECT_ON_CRASH",
-                "Crash Reconciliation Required · UNCERTAIN_SIDE_EFFECT_ON_CRASH",
+                "外部执行结果未知，请先核对",
+                "External outcome unknown — verify before retrying",
               )}
             </p>
             <p className="text-[11px] text-ink-muted leading-relaxed">
               {t(
-                "上次运行在执行无服务端去重保障的外部副作用时中断，系统无法自动确认目标端是否已收到请求。请先核查外部系统：若已生效请点「标记外部已完成」，若未生效再点「批准并继续」。",
-                "The previous run interrupted while executing an external side effect without idempotency guarantees. Verify the external target first: choose “Mark Externally Completed” if it already succeeded, or “Approve & Resume” to retry.",
+                "请先核查外部系统。若已生效，请点「标记外部已完成」。仅在确认未生效后选择重试，避免重复执行。",
+                "Verify the external target first. Mark the operation externally completed if it succeeded. Retry only after confirming it did not take effect.",
               )}
             </p>
           </div>
@@ -198,7 +198,7 @@ function ApprovalCard({ approval }: ApprovalCardProps) {
         </div>
       )}
 
-      {!isCrashUncertain && !isBudgetExceeded && (
+      {!needsReconciliation && !isBudgetExceeded && (
         <div className="flex items-center gap-2 text-[10px] data-mono text-ink-faint">
           <span className="px-1.5 py-0.5 rounded bg-obsidian-850 border border-obsidian-700 text-ink-muted">
             {approval.reasonCode}
@@ -358,7 +358,7 @@ function ApprovalCard({ approval }: ApprovalCardProps) {
           ) : (
             <Check className="w-3.5 h-3.5" />
           )}
-          {t("批准并恢复", "Approve & Resume")}
+          {needsReconciliation ? t("确认未生效并重试", "Confirm Not Completed & Retry") : t("批准并恢复", "Approve & Resume")}
         </button>
 
         <button
@@ -368,10 +368,10 @@ function ApprovalCard({ approval }: ApprovalCardProps) {
           className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border border-amber-500/40 bg-amber-500/10 text-amber-500 hover:bg-amber-500/15 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
         >
           <Edit3 className="w-3.5 h-3.5" />
-          {t("编辑参数并批准", "Edit Args & Approve")}
+          {needsReconciliation ? t("确认未生效，修改并重试", "Confirm Not Completed, Edit & Retry") : t("编辑参数并批准", "Edit Args & Approve")}
         </button>
 
-        {(isT3 || isCrashUncertain) && (
+        {(isT3 || needsReconciliation) && (
           <button
             type="button"
             disabled={resolving}

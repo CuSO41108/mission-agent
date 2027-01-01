@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { createTestWebhook, deliveryCases } from "./feishuFixture";
 import { closeDatabase, getDb, initDatabase } from "../src/core/db/client";
 import { migrateDatabase } from "../src/core/db/migrate";
 import {
@@ -13,6 +15,7 @@ import {
 } from "../src/core/config/deepseekClient";
 import {
   deriveFeishuIdempotencyUuid,
+  UncertainIntegrationStateError,
   sendFeishuText,
 } from "../src/core/integrations/feishuConnector";
 import {
@@ -809,6 +812,311 @@ test("步骤感知崩溃恢复：运行中 T2 升级为 T3 UNCERTAIN_SIDE_EFFECT
   }
 });
 
+function createTestApp() {
+  const feishuApp = createIntegration({
+    name: "自建应用机器人",
+    type: "chat",
+    description: "测试 sha256 uuid",
+    config: {
+      provider: "Feishu",
+      account: "",
+      endpoint: "https://open.feishu.cn",
+      imapHost: "",
+      imapPort: null,
+      smtpHost: "",
+      smtpPort: null,
+      webhookUrl: "",
+      authType: "oauth2",
+      mode: "feishu_app",
+      targets: [{ id: "oc_1", name: "产品群", kind: "chat" }],
+    },
+    secrets: { clientId: "cli_123", clientSecret: "sec_456" },
+  });
+  IntegrationRepository.updateStatus(feishuApp.id, "connected");
+  return feishuApp;
+}
+
+test("飞书发送前取消、令牌获取中取消和重试等待超时", async (t) => {
+  initDatabase({ dbPath: ":memory:" });
+  migrateDatabase();
+  t.after(closeDatabase);
+  const input = {
+    integrationId: createTestApp().id, targetId: "oc_1", text: "测试", idempotencyKey: "send-1",
+  };
+  let tokens = 0;
+  let sends = 0;
+  const controller = new AbortController();
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (String(url).includes("tenant_access_token")) {
+      tokens++;
+      if (tokens === 1) {
+        controller.abort();
+        assert.equal(init.signal.aborted, true);
+      }
+      return Response.json({ code: 0, tenant_access_token: "tok" });
+    }
+    sends++;
+    throw new TypeError("connection reset");
+  });
+  await assert.rejects(sendFeishuText({ ...input, signal: AbortSignal.abort() }), { name: "AbortError" });
+  assert.equal(tokens, 0);
+  await assert.rejects(sendFeishuText({ ...input, signal: controller.signal }), { name: "AbortError" });
+  assert.equal(sends, 0);
+  await assert.rejects(sendFeishuText({ ...input, timeoutMs: 50 }), UncertainIntegrationStateError);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(tokens, 2);
+  assert.equal(sends, 1, "超时后不能继续重试");
+});
+
+test("总时限截断工具超时，定时器早于墙钟触发时仍归因 WALL_TIME_EXCEEDED", async (t) => {
+  initDatabase({ dbPath: ":memory:" });
+  migrateDatabase();
+  t.after(closeDatabase);
+  const folder = createFolder({
+    name: "总时限", category: "ops", priority: "high", deadline: null, agentEnabled: true,
+  });
+  const { run } = AgentRunRepository.enqueue({ folderId: folder.id, source: "manual" });
+  AgentRunRepository.claim(run.id);
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const registry = new ToolRegistry([{
+    kind: "builtin",
+    listTools: () => new BuiltinToolProvider().listTools(),
+    async executeTool(_name, _args, context) {
+      assert.equal(context.timeoutMs, 40);
+      now = start + 49;
+      return new Promise(() => {}); // 真实定时器运行，墙钟停在截止前 1ms。
+    },
+  }]);
+  const scripted = createScriptedLlm([() => {
+    now = start + 10;
+    return { toolCalls: [{
+      id: "read", type: "function", function: { name: "builtin__folder_overview", arguments: "{}" },
+    }] };
+  }]);
+  const result = await runAgentLoop({
+    runId: run.id, folderId: folder.id, config: TEST_MODEL_CONFIG, systemPrompt: "", userMessage: "",
+    streamLlm: scripted.streamLlm, toolRegistry: registry, maxWallTimeMs: 50, toolTimeoutMs: 5_000,
+  });
+  assert.equal(result.errorCode, "WALL_TIME_EXCEEDED");
+  assert.match(result.error!, /50ms/);
+  assert.doesNotMatch(result.error!, /5000ms/);
+});
+
+test("MCP 自身的短超时保留实际时长，即使外层工具时限受总时限约束", async (t) => {
+  initDatabase({ dbPath: ":memory:" });
+  migrateDatabase();
+  const folder = createFolder({
+    name: "MCP 时限", category: "ops", priority: "high", deadline: null, agentEnabled: true,
+  });
+  const server = McpServerRepository.upsert({
+    name: "测试", slug: "slow", transport: "stdio", command: "node",
+    args: [], envAllowlist: [], cwd: os.tmpdir(), enabled: true, trustLevel: "trusted",
+  });
+  const manager = new McpClientManager({
+    callTimeoutMs: 25,
+    transportFactory: () => ({
+      transport: { close: async () => undefined },
+      client: {
+        connect: async () => undefined, close: async () => undefined,
+        listTools: async () => ({ tools: [
+          { name: "read", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+          { name: "lookup", inputSchema: { type: "object" }, annotations: { readOnlyHint: true, openWorldHint: true } },
+          { name: "write", inputSchema: { type: "object" }, annotations: { openWorldHint: true } },
+        ] }),
+        callTool: () => new Promise(() => {}),
+      },
+    }),
+  });
+  t.after(async () => { await manager.disposeAll(); closeDatabase(); });
+  const { tools } = await manager.testServerConnection(server.id);
+  const registry = new ToolRegistry([new McpToolProvider(manager)]);
+  const { run } = AgentRunRepository.enqueue({ folderId: folder.id, source: "manual" });
+  AgentRunRepository.claim(run.id);
+  const scripted = createScriptedLlm([() => ({ toolCalls: [{
+    id: "read", type: "function", function: { name: tools[0].exposedName, arguments: "{}" },
+  }] })]);
+  const result = await runAgentLoop({
+    runId: run.id, folderId: folder.id, config: TEST_MODEL_CONFIG, systemPrompt: "", userMessage: "",
+    streamLlm: scripted.streamLlm, toolRegistry: registry, maxWallTimeMs: 2_000, toolTimeoutMs: 5_000,
+  });
+  assert.equal(result.errorCode, "TOOL_TIMEOUT");
+  assert.ok(result.error?.includes(tools[0].exposedName));
+  assert.match(result.error!, /25ms/);
+  assert.doesNotMatch(result.error!, /5000ms/);
+
+  // 可信服务的外部查询仍须审批，但超时不需要对账。写操作则必须对账。
+  for (const name of ["lookup", "write"]) {
+    const tool = tools.find((item) => item.name === name)!;
+    assert.equal((await registry.getTool(tool.exposedName))?.definition.riskTier, "T2");
+    const outcome = await registry.executeTool(tool.exposedName, {}, {
+      folderId: folder.id, runId: run.id, stepId: name, stepIndex: 1, idempotencyKey: name,
+    });
+    assert.equal(outcome.errorCode, name === "lookup" ? "TOOL_TIMEOUT" : "UNCERTAIN_SIDE_EFFECT");
+  }
+});
+
+for (const mode of ["tool", "wall", "cancel"] as const) {
+  test(`工具截止时间 ${mode}：只读工具退出，释放队列并忽略迟到结果`, async (t) => {
+    initDatabase({ dbPath: ":memory:" });
+    migrateDatabase();
+    const queue = new AgentRunQueue();
+    t.after(() => { queue.stop(); closeDatabase(); });
+    const makeFolder = (name: string) => createFolder({
+      name, category: "ops", priority: "high", deadline: null, agentEnabled: true,
+    });
+    const first = makeFolder("慢工具");
+    const next = makeFolder("后续任务");
+    let pendingSignal: AbortSignal | undefined;
+    let finish: () => void;
+    const late = new Promise<void>((resolve) => { finish = resolve; });
+    const registry = new ToolRegistry([{
+      kind: "builtin",
+      listTools: () => new BuiltinToolProvider().listTools(),
+      async executeTool(_name, _args, context) {
+        pendingSignal = context.signal;
+        await late; // 模拟无法取消的第三方调用
+        return { ok: true, output: {}, outputText: "late" };
+      },
+    }]);
+    const scripted = createScriptedLlm([
+      () => ({ toolCalls: [{
+        id: "read", type: "function", function: { name: "builtin__folder_overview", arguments: "{}" },
+      }] }),
+      () => ({ content: "已完成" }),
+    ]);
+    queue.configure(() => ({ config: TEST_MODEL_CONFIG, options: {
+      toolRegistry: registry, streamLlm: scripted.streamLlm,
+      toolTimeoutMs: mode === "tool" ? 100 : 5_000,
+      maxWallTimeMs: mode === "wall" ? 150 : 5_000,
+    } }));
+    const { run } = queue.enqueue({ folderId: first.id, source: "manual" });
+    const queued = queue.enqueue({ folderId: next.id, source: "manual" }).run;
+    await waitUntil(() => Boolean(pendingSignal));
+    assert.equal(AgentRunRepository.getById(queued.id)?.status, "queued");
+    if (mode === "cancel") queue.cancel(run.id);
+    await waitUntil(() => AgentRunRepository.getById(queued.id)?.status === "succeeded");
+    assert.equal(pendingSignal.aborted, true);
+    assert.equal(AgentRunRepository.hasLockForKey(run.lockKey), false);
+    assert.equal(AgentRunRepository.getById(run.id)?.errorCode,
+      mode === "cancel" ? "USER_CANCELLED" : mode === "wall" ? "WALL_TIME_EXCEEDED" : "TOOL_TIMEOUT");
+    const step = AgentRunStepRepository.listByRun(run.id).find((s) => s.toolName === "builtin__folder_overview")!;
+    assert.ok(step.latencyMs >= 0);
+    assert.equal(JSON.parse(step.outputJson!).errorCode, mode === "cancel" ? "RUN_CANCELLED" : "TOOL_TIMEOUT");
+    finish();
+    await new Promise(setImmediate);
+    assert.deepEqual(AgentRunStepRepository.getById(step.id), step);
+  });
+}
+
+for (const [phase, cancel] of [["headers", false], ["body", true], ["body", false]] as const) {
+  test(`Webhook 截止时间 ${phase} ${cancel ? "取消" : "超时"}：中断真实 HTTP 等待并暂停对账`, async (t) => {
+    initDatabase({ dbPath: ":memory:" });
+    migrateDatabase();
+    const queue = new AgentRunQueue();
+    let received = 0;
+    let closed = false;
+    const server = createServer((req, res) => {
+      received++;
+      req.resume();
+      res.on("close", () => { closed = true; });
+      if (phase === "body") res.write('{"code":');
+    });
+    t.after(() => {
+      queue.stop();
+      server.closeAllConnections();
+      server.close();
+      closeDatabase();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const realFetch = globalThis.fetch;
+    t.mock.method(globalThis, "fetch", (_url, init) =>
+      realFetch(`http://127.0.0.1:${address.port}`, init));
+    const folder = createFolder({
+      name: "慢请求", category: "ops", priority: "high", deadline: null, agentEnabled: true,
+    });
+    const args = createTestWebhook();
+    const scripted = createScriptedLlm([() => ({ toolCalls: [{
+      id: "slow", type: "function",
+      function: { name: "builtin__feishu_send", arguments: JSON.stringify(args) },
+    }] })]);
+    queue.configure(() => ({ config: TEST_MODEL_CONFIG, options: {
+      streamLlm: scripted.streamLlm, toolTimeoutMs: cancel ? 5_000 : 400,
+    } }));
+    const { run } = queue.enqueue({ folderId: folder.id, source: "manual" });
+    await waitUntil(() => ApprovalRepository.listPending().length === 1);
+    const initial = ApprovalRepository.listPending()[0];
+    assert.ok((await queue.resolveApproval(initial.id, { action: "approve" })).ok);
+    await waitUntil(() => received > 0);
+    if (cancel) queue.cancel(run.id);
+    await waitUntil(() => closed && AgentRunRepository.getById(run.id)?.status === "waiting_approval");
+    assert.equal(AgentRunRepository.hasLockForKey(run.lockKey), false);
+    assert.equal(received, 1);
+    assert.deepEqual(ApprovalRepository.listPending().map((a) => a.riskTier), ["T3"]);
+    const step = AgentRunStepRepository.getById(initial.stepId)!;
+    assert.match(step.error!, cancel ? /取消/ : /超时/);
+    assert.equal(scripted.getCallCount(), 1);
+  });
+}
+
+for (const scenario of deliveryCases) {
+  test(`Agent Webhook ${scenario.name}：审批、对账与恢复`, async (t) => {
+    initDatabase({ dbPath: ":memory:" });
+    migrateDatabase();
+    const queue = new AgentRunQueue(runAgentOnce);
+    t.after(() => { queue.stop(); closeDatabase(); });
+    const folder = createFolder({
+      name: "对账", category: "ops", priority: "high", deadline: null, agentEnabled: true,
+    });
+    const args = createTestWebhook();
+    let sends = 0;
+    t.mock.method(globalThis, "fetch", async () =>
+      ++sends === 1 ? scenario.response() : Response.json({ StatusCode: 0 }));
+    const scripted = createScriptedLlm([
+      () => ({ toolCalls: [{
+        id: "send", type: "function",
+        function: { name: "builtin__feishu_send", arguments: JSON.stringify(args) },
+      }] }),
+      () => ({ content: "结束" }),
+    ]);
+    queue.configure(() => ({ config: TEST_MODEL_CONFIG, options: { streamLlm: scripted.streamLlm } }));
+    const { run } = queue.enqueue({ folderId: folder.id, source: "manual" });
+    await waitUntil(() => ApprovalRepository.listPending().length === 1);
+    const initial = ApprovalRepository.listPending()[0];
+    assert.equal(sends, 0);
+    assert.ok((await queue.resolveApproval(initial.id, { action: "approve" })).ok);
+    await waitUntil(() => sends > 0 && AgentRunRepository.getById(run.id)?.status !== "running");
+    const step = () => AgentRunStepRepository.getById(initial.stepId)!;
+    assert.equal(sends, 1);
+    if (scenario.outcome === "unknown") {
+      assert.equal(AgentRunRepository.getById(run.id)?.status, "waiting_approval");
+      assert.equal(AgentRunRepository.hasLockForKey(run.lockKey), false);
+      assert.equal(step().status, "waiting_approval");
+      assert.equal(scripted.getCallCount(), 1);
+      AgentRunRepository.recoverInterruptedRuns();
+      const pending = ApprovalRepository.listPending();
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0].riskTier, "T3");
+      assert.equal(pending[0].idempotencyKey, initial.idempotencyKey);
+      const retry = scenario.name === "断连";
+      assert.ok((await queue.resolveApproval(pending[0].id, {
+        action: retry ? "approve" : "mark_externally_completed",
+      })).ok);
+      await waitUntil(() => AgentRunRepository.getById(run.id)?.status === "succeeded");
+      assert.equal(sends, retry ? 2 : 1);
+      assert.match(step().outputJson!, retry ? /"sent":true/ : /markedExternallyCompleted/);
+    } else {
+      assert.equal(step().status, scenario.outcome === "sent" ? "succeeded" : "failed");
+      assert.equal(JSON.parse(step().outputJson!).sent === true, scenario.outcome === "sent");
+    }
+    assert.equal(ApprovalRepository.listPending().length, 0);
+    assert.equal(scripted.getCallCount(), 2);
+  });
+}
+
 test("Feishu sha256 幂等键防截断碰撞 + McpClientManager env 白名单清洗与风险分级", async () => {
   initDatabase({ dbPath: ":memory:" });
   migrateDatabase();
@@ -824,47 +1132,27 @@ test("Feishu sha256 幂等键防截断碰撞 + McpClientManager env 白名单清
     assert.match(uuidA, /^[0-9a-f]{40}$/);
     assert.notEqual(uuidA, uuidB);
 
-    // 验证 feishu_app 实际请求 URL 携带 sha256 派生的 uuid
-    const feishuApp = createIntegration({
-      name: "自建应用机器人",
-      type: "chat",
-      description: "测试 sha256 uuid",
-      config: {
-        provider: "Feishu",
-        account: "",
-        endpoint: "https://open.feishu.cn",
-        imapHost: "",
-        imapPort: null,
-        smtpHost: "",
-        smtpPort: null,
-        webhookUrl: "",
-        authType: "oauth2",
-        mode: "feishu_app",
-        targets: [{ id: "oc_1", name: "产品群", kind: "chat" }],
-      },
-      secrets: { clientId: "cli_123", clientSecret: "sec_456" },
-    });
-    IntegrationRepository.updateStatus(feishuApp.id, "connected");
+    // 同一逻辑发送即使响应丢失也要在请求体中复用 uuid。
+    const feishuApp = createTestApp();
 
-    const requestedUrls: string[] = [];
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const s = String(url);
-      requestedUrls.push(s);
-      if (s.includes("tenant_access_token")) {
-        return new Response(JSON.stringify({ code: 0, tenant_access_token: "tok" }), { status: 200 });
+    const requests: { url: URL; uuid: string }[] = [];
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes("tenant_access_token")) {
+        return Response.json({ code: 0, tenant_access_token: "tok" });
       }
-      return new Response(JSON.stringify({ code: 0, data: { message_id: "om_1" } }), { status: 200 });
-    }) as typeof fetch;
+      requests.push({ url: new URL(String(url)), uuid: JSON.parse(String(init?.body)).uuid });
+      if (requests.length < 3) throw new TypeError("connection reset");
+      return Response.json({ code: 0, data: { message_id: "om_1" } });
+    };
 
-    await sendFeishuText({
-      integrationId: feishuApp.id,
-      targetId: "oc_1",
-      text: "hello",
-      idempotencyKey: `${prefix}:step-a`,
-    });
-    const sendUrl = requestedUrls.find((u) => u.includes("/im/v1/messages"));
-    assert.ok(sendUrl);
-    assert.equal(new URL(sendUrl).searchParams.get("uuid"), uuidA);
+    const payload = { integrationId: feishuApp.id, targetId: "oc_1", text: "hello" };
+    await sendFeishuText({ ...payload, idempotencyKey: `${prefix}:step-a` });
+    await sendFeishuText({ ...payload, idempotencyKey: `${prefix}:step-b` });
+    assert.deepEqual(requests.map((r) => r.uuid), [uuidA, uuidA, uuidA, uuidB]);
+    for (const { url } of requests) {
+      assert.equal(url.searchParams.has("uuid"), false);
+      assert.equal(url.searchParams.get("receive_id_type"), "chat_id");
+    }
 
     // 2. McpClientManager env 白名单严格清洗
     const sanitized = buildSanitizedMcpEnv(["GITHUB_TOKEN"], {

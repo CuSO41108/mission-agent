@@ -19,6 +19,7 @@ import {
   type ChatOptions,
   type ChatResult,
 } from "../config/deepseekClient";
+import { DEFAULT_TOOL_TIMEOUT_MS } from "../deadline";
 import { AgentRunRepository } from "../repositories/agentRunRepository";
 import { AgentRunStepRepository } from "../repositories/agentRunStepRepository";
 import {
@@ -70,6 +71,7 @@ export interface AgentLoopInput {
   maxToolCallsPerStep?: number;
   maxTokenBudget?: number;
   maxWallTimeMs?: number;
+  toolTimeoutMs?: number;
   /** 若提供，则只暴露指定工具子集（或空数组表示纯文本流式对话）。 */
   allowedToolNames?: string[];
   emitRuntimeEvent?: (event: RuntimeEvent) => void;
@@ -347,6 +349,14 @@ export async function runAgentLoop(
     input.maxToolCallsPerStep ?? DEFAULT_MAX_TOOL_CALLS_PER_STEP;
   const maxTokenBudget = input.maxTokenBudget ?? DEFAULT_MAX_TOKEN_BUDGET;
   const maxWallTimeMs = input.maxWallTimeMs ?? DEFAULT_MAX_WALL_TIME_MS;
+  const deadline = wallStart + maxWallTimeMs;
+  const toolTimeoutMs = input.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
+  const wallTimeout = {
+    error: `Agent 执行超过最大时长限制（${maxWallTimeMs}ms）`,
+    errorCode: "WALL_TIME_EXCEEDED",
+  };
+  let timeoutFailure: { error: string; errorCode: string } | undefined;
+  const stopped = () => input.signal?.aborted || timeoutFailure !== undefined || Date.now() >= deadline;
   const registry = input.toolRegistry ?? createDefaultToolRegistry();
   const streamFn = input.streamLlm ?? chatStream;
 
@@ -406,6 +416,52 @@ export async function runAgentLoop(
   let lastModel = state.lastModel ?? input.config.model;
   let stepsExecuted = 0;
 
+  // 预审批和发送后对账共用一个事务，避免重启时出现已暂停却没有审批单的步骤。
+  const pauseTool = (
+    step: AgentRunStepRecord,
+    args: Record<string, unknown>,
+    uncertain?: { error: string; finishedAt: number; latencyMs: number },
+  ): ApprovalRequestRecord => {
+    const toolName = step.toolName ?? "unknown_tool";
+    const riskTier = uncertain || step.riskTier === "T3" ? "T3" : "T2";
+    const summary = uncertain ? `等待人工核对：${toolName}` : `等待人工审批：${toolName}`;
+    const proposedArgsJson = JSON.stringify(args);
+    const argsHash = computeArgsHash(args);
+    const idempotencyKey = step.idempotencyKey ??
+      makeStepIdempotencyKey(input.runId, step.stepIndex, step.toolCallId ?? step.id);
+    let approval: ApprovalRequestRecord;
+    AgentRunRepository.pauseForApproval(input.runId, step.stepIndex, summary, () => {
+      AgentRunStepRepository.update(step.id, {
+        status: "waiting_approval", argsJson: proposedArgsJson, argsHash, idempotencyKey,
+        ...uncertain,
+      });
+      approval = ApprovalRepository.findPendingByStep("agent_run", input.runId, step.id, step.stepIndex)
+        ?? ApprovalRepository.createPending({
+          sourceType: "agent_run",
+          runId: input.runId,
+          stepId: step.id,
+          iteration: step.stepIndex,
+          riskTier,
+          reasonCode: uncertain ? "UNCERTAIN_SIDE_EFFECT_ON_CRASH" : "PRE_EXEC_SIDE_EFFECT",
+          toolName,
+          proposedArgsJson,
+          argsHash,
+          previewText: uncertain?.error ?? buildApprovalPreview(toolName, args, riskTier),
+          idempotencyKey,
+          stateEtag: computeFolderStateEtag(input.folderId),
+        });
+    });
+    emit({
+      type: "approval_required", runId: input.runId, runKind: "agent", folderId: input.folderId,
+      stepId: step.id, stepIndex: step.stepIndex, approval, timestamp: Date.now(),
+    });
+    emit({
+      type: "run_status_changed", runId: input.runId, runKind: "agent", folderId: input.folderId,
+      status: "waiting_approval", summary, timestamp: Date.now(),
+    });
+    return approval;
+  };
+
   /**
    * 执行单个已持久化的 tool_call 步骤（用于 T0 并发 / T1 串行 / 已批准 T2-T3 恢复）。
    */
@@ -416,6 +472,7 @@ export async function runAgentLoop(
     step: AgentRunStepRecord;
     toolMessage: ChatMessage;
     loopHardAbort?: boolean;
+    approval?: ApprovalRequestRecord;
   }> => {
     const toolName = step.toolName ?? "unknown_tool";
     const toolCallId = step.toolCallId ?? step.id;
@@ -583,7 +640,11 @@ export async function runAgentLoop(
       step.idempotencyKey ??
       makeStepIdempotencyKey(input.runId, step.stepIndex, toolCallId);
 
+    const remainingMs = Math.max(0, deadline - Date.now());
+    const wallCapped = remainingMs <= toolTimeoutMs;
+    const timeoutMs = Math.min(toolTimeoutMs, remainingMs);
     const execResult = await registry.executeTool(toolName, args, {
+      timeoutMs,
       folderId: input.folderId,
       runId: input.runId,
       stepId: step.id,
@@ -598,6 +659,28 @@ export async function runAgentLoop(
 
     const finishedAt = Date.now();
     const latencyMs = finishedAt - startedAt;
+    if (execResult.errorCode === "TOOL_TIMEOUT") {
+      // 以派发时的预算和实际触发的计时器归因，避免墙钟精度和并发工具收尾影响结果。
+      const actualLimit = execResult.timeoutMs ?? timeoutMs;
+      timeoutFailure ??= wallCapped && actualLimit === remainingMs
+        ? wallTimeout
+        : {
+            error: `工具 ${toolName} ${execResult.error ?? `调用超时（${actualLimit}ms）`}`,
+            errorCode: "TOOL_TIMEOUT",
+          };
+    }
+    if (execResult.errorCode === "UNCERTAIN_SIDE_EFFECT") {
+      const approval = pauseTool(step, args, {
+        error: execResult.error ?? "请人工核对外部执行结果",
+        finishedAt,
+        latencyMs,
+      });
+      return {
+        step: AgentRunStepRepository.getById(step.id)!,
+        approval,
+        toolMessage: { role: "tool", tool_call_id: toolCallId, name: toolName, content: execResult.outputText },
+      };
+    }
     const stepStatus = execResult.ok ? "succeeded" : "failed";
 
     const artifactPath = extractArtifactPath(execResult);
@@ -664,7 +747,6 @@ export async function runAgentLoop(
    */
   const processToolStepsBatch = async (
     toolSteps: AgentRunStepRecord[],
-    stepIndex: number,
   ): Promise<
     | { action: "continue" }
     | { action: "paused"; approval: ApprovalRequestRecord }
@@ -722,7 +804,7 @@ export async function runAgentLoop(
 
     // 2. T1 本地写入串行执行
     for (const step of t1Steps) {
-      if (input.signal?.aborted) break;
+      if (stopped()) break;
       const res = await executeSingleToolStep(step);
       messageBySubIndex.set(step.subIndex, res.toolMessage);
       if (res.loopHardAbort) {
@@ -744,6 +826,7 @@ export async function runAgentLoop(
 
     // 3. T2/T3 审批闸门处理
     for (const step of gatedSteps) {
+      if (stopped()) break;
       const toolName = step.toolName ?? "unknown_tool";
       const toolCallId = step.toolCallId ?? step.id;
       const riskTier: "T2" | "T3" = step.riskTier === "T3" ? "T3" : "T2";
@@ -824,77 +907,12 @@ export async function runAgentLoop(
       if (approved && approved.status === "approved") {
         // 核验 argsHash 与已审批参数一致后执行
         const res = await executeSingleToolStep(step, approved);
+        if (res.approval) return { action: "paused", approval: res.approval };
         messages.push(res.toolMessage);
         continue;
       }
 
-      // 尚未审批：创建（或复用）pending approval_requests，原子暂停 Run 并释放资源锁
-      let approval = ApprovalRepository.findPendingByStep(
-        "agent_run",
-        input.runId,
-        step.id,
-        step.stepIndex,
-      );
-      if (!approval) {
-        const stateEtag = computeFolderStateEtag(input.folderId);
-        const proposedArgsJson = JSON.stringify(parsedArgsValue);
-        const argsHash = computeArgsHash(parsedArgsValue);
-        const idempotencyKey =
-          step.idempotencyKey ??
-          makeStepIdempotencyKey(input.runId, step.stepIndex, toolCallId);
-
-        AgentRunStepRepository.update(step.id, {
-          status: "waiting_approval",
-          argsJson: proposedArgsJson,
-          argsHash,
-          idempotencyKey,
-        });
-
-        approval = ApprovalRepository.createPending({
-          sourceType: "agent_run",
-          runId: input.runId,
-          stepId: step.id,
-          iteration: step.stepIndex,
-          riskTier,
-          reasonCode: "PRE_EXEC_SIDE_EFFECT",
-          toolName,
-          proposedArgsJson,
-          argsHash,
-          previewText: buildApprovalPreview(toolName, parsedArgsValue, riskTier),
-          idempotencyKey,
-          stateEtag,
-        });
-      } else {
-        AgentRunStepRepository.update(step.id, { status: "waiting_approval" });
-      }
-
-      AgentRunRepository.pauseForApproval(
-        input.runId,
-        stepIndex,
-        `等待人工审批：${toolName}`,
-      );
-
-      emit({
-        type: "approval_required",
-        runId: input.runId,
-        runKind: "agent",
-        folderId: input.folderId,
-        stepId: step.id,
-        stepIndex: step.stepIndex,
-        approval,
-        timestamp: Date.now(),
-      });
-      emit({
-        type: "run_status_changed",
-        runId: input.runId,
-        runKind: "agent",
-        folderId: input.folderId,
-        status: "waiting_approval",
-        summary: `等待人工审批：${toolName}`,
-        timestamp: Date.now(),
-      });
-
-      return { action: "paused", approval };
+      return { action: "paused", approval: pauseTool(step, parsedArgsValue) };
     }
 
     return { action: "continue" };
@@ -902,10 +920,7 @@ export async function runAgentLoop(
 
   // 如果是从 HITL 审批恢复，且上一轮尚有待处理的 tool_call 步骤，先消化完该批步骤！
   if (state.pendingToolSteps.length > 0 && state.lastLlmStepIndex >= 0) {
-    const resumeBatch = await processToolStepsBatch(
-      state.pendingToolSteps,
-      state.lastLlmStepIndex,
-    );
+    const resumeBatch = await processToolStepsBatch(state.pendingToolSteps);
     if (resumeBatch.action === "paused") {
       return {
         status: "waiting_approval",
@@ -952,7 +967,7 @@ export async function runAgentLoop(
       };
     }
 
-    if (Date.now() - wallStart > maxWallTimeMs) {
+    if (timeoutFailure || Date.now() >= deadline) {
       return {
         status: "failed",
         content: "",
@@ -961,8 +976,7 @@ export async function runAgentLoop(
         estimatedCostUsd,
         stepsExecuted,
         artifactPaths: state.artifactPaths,
-        error: `Agent 执行超过最大时长限制（${maxWallTimeMs}ms）`,
-        errorCode: "WALL_TIME_EXCEEDED",
+        ...(timeoutFailure ?? wallTimeout),
       };
     }
 
@@ -1370,7 +1384,7 @@ export async function runAgentLoop(
       persistedToolSteps.push(stepRecord);
     }
 
-    const batchOutcome = await processToolStepsBatch(persistedToolSteps, stepIndex);
+    const batchOutcome = await processToolStepsBatch(persistedToolSteps);
     if (batchOutcome.action === "paused") {
       return {
         status: "waiting_approval",
