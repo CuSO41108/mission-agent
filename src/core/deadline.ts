@@ -1,7 +1,7 @@
 export const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
 
 export class OperationTimeoutError extends Error {
-  constructor(timeoutMs: number) {
+  constructor(readonly timeoutMs: number) {
     super(`调用超时（${timeoutMs}ms）`);
   }
 }

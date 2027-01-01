@@ -868,6 +868,83 @@ test("飞书发送前取消、令牌获取中取消和重试等待超时", async
   assert.equal(sends, 1, "超时后不能继续重试");
 });
 
+test("总时限截断工具超时，定时器早于墙钟触发时仍归因 WALL_TIME_EXCEEDED", async (t) => {
+  initDatabase({ dbPath: ":memory:" });
+  migrateDatabase();
+  t.after(closeDatabase);
+  const folder = createFolder({
+    name: "总时限", category: "ops", priority: "high", deadline: null, agentEnabled: true,
+  });
+  const { run } = AgentRunRepository.enqueue({ folderId: folder.id, source: "manual" });
+  AgentRunRepository.claim(run.id);
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const registry = new ToolRegistry([{
+    kind: "builtin",
+    listTools: () => new BuiltinToolProvider().listTools(),
+    async executeTool(_name, _args, context) {
+      assert.equal(context.timeoutMs, 40);
+      now = start + 49;
+      return new Promise(() => {}); // 真实定时器运行，墙钟停在截止前 1ms。
+    },
+  }]);
+  const scripted = createScriptedLlm([() => {
+    now = start + 10;
+    return { toolCalls: [{
+      id: "read", type: "function", function: { name: "builtin__folder_overview", arguments: "{}" },
+    }] };
+  }]);
+  const result = await runAgentLoop({
+    runId: run.id, folderId: folder.id, config: TEST_MODEL_CONFIG, systemPrompt: "", userMessage: "",
+    streamLlm: scripted.streamLlm, toolRegistry: registry, maxWallTimeMs: 50, toolTimeoutMs: 5_000,
+  });
+  assert.equal(result.errorCode, "WALL_TIME_EXCEEDED");
+  assert.match(result.error!, /50ms/);
+  assert.doesNotMatch(result.error!, /5000ms/);
+});
+
+test("MCP 自身的短超时保留实际时长，即使外层工具时限受总时限约束", async (t) => {
+  initDatabase({ dbPath: ":memory:" });
+  migrateDatabase();
+  const folder = createFolder({
+    name: "MCP 时限", category: "ops", priority: "high", deadline: null, agentEnabled: true,
+  });
+  const server = McpServerRepository.upsert({
+    name: "测试", slug: "slow", transport: "stdio", command: "node",
+    args: [], envAllowlist: [], cwd: os.tmpdir(), enabled: true, trustLevel: "trusted",
+  });
+  const manager = new McpClientManager({
+    callTimeoutMs: 25,
+    transportFactory: () => ({
+      transport: { close: async () => undefined },
+      client: {
+        connect: async () => undefined, close: async () => undefined,
+        listTools: async () => ({ tools: [
+          { name: "read", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+        ] }),
+        callTool: () => new Promise(() => {}),
+      },
+    }),
+  });
+  t.after(async () => { await manager.disposeAll(); closeDatabase(); });
+  const { tools } = await manager.testServerConnection(server.id);
+  const registry = new ToolRegistry([new McpToolProvider(manager)]);
+  const { run } = AgentRunRepository.enqueue({ folderId: folder.id, source: "manual" });
+  AgentRunRepository.claim(run.id);
+  const scripted = createScriptedLlm([() => ({ toolCalls: [{
+    id: "read", type: "function", function: { name: tools[0].exposedName, arguments: "{}" },
+  }] })]);
+  const result = await runAgentLoop({
+    runId: run.id, folderId: folder.id, config: TEST_MODEL_CONFIG, systemPrompt: "", userMessage: "",
+    streamLlm: scripted.streamLlm, toolRegistry: registry, maxWallTimeMs: 2_000, toolTimeoutMs: 5_000,
+  });
+  assert.equal(result.errorCode, "TOOL_TIMEOUT");
+  assert.ok(result.error?.includes(tools[0].exposedName));
+  assert.match(result.error!, /25ms/);
+  assert.doesNotMatch(result.error!, /5000ms/);
+});
+
 for (const mode of ["tool", "wall", "cancel"] as const) {
   test(`工具截止时间 ${mode}：只读工具退出，释放队列并忽略迟到结果`, async (t) => {
     initDatabase({ dbPath: ":memory:" });

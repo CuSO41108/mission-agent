@@ -65,6 +65,8 @@ export interface ToolExecutionResult {
   truncated?: boolean;
   error?: string;
   errorCode?: string;
+  /** 实际触发超时的时限。MCP 内部时限可能短于外层工具时限。 */
+  timeoutMs?: number;
   validationErrors?: string[];
 }
 
@@ -1019,7 +1021,10 @@ export class ToolRegistry {
       const errorCode = uncertain ? "UNCERTAIN_SIDE_EFFECT" : cancelled ? "RUN_CANCELLED"
         : timedOut ? "TOOL_TIMEOUT" : "TOOL_EXECUTION_ERROR";
       const output = { error, errorCode };
-      return { ok: false, output, outputText: JSON.stringify(output), error, errorCode };
+      return {
+        ok: false, output, outputText: JSON.stringify(output), error, errorCode,
+        ...(timedOut ? { timeoutMs: err.timeoutMs } : {}),
+      };
     }
   }
 

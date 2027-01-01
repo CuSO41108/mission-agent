@@ -351,8 +351,12 @@ export async function runAgentLoop(
   const maxWallTimeMs = input.maxWallTimeMs ?? DEFAULT_MAX_WALL_TIME_MS;
   const deadline = wallStart + maxWallTimeMs;
   const toolTimeoutMs = input.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
-  let timedOutTool: string | undefined;
-  const stopped = () => input.signal?.aborted || timedOutTool || Date.now() >= deadline;
+  const wallTimeout = {
+    error: `Agent 执行超过最大时长限制（${maxWallTimeMs}ms）`,
+    errorCode: "WALL_TIME_EXCEEDED",
+  };
+  let timeoutFailure: { error: string; errorCode: string } | undefined;
+  const stopped = () => input.signal?.aborted || timeoutFailure !== undefined || Date.now() >= deadline;
   const registry = input.toolRegistry ?? createDefaultToolRegistry();
   const streamFn = input.streamLlm ?? chatStream;
 
@@ -637,8 +641,10 @@ export async function runAgentLoop(
       makeStepIdempotencyKey(input.runId, step.stepIndex, toolCallId);
 
     const remainingMs = Math.max(0, deadline - Date.now());
+    const wallCapped = remainingMs <= toolTimeoutMs;
+    const timeoutMs = Math.min(toolTimeoutMs, remainingMs);
     const execResult = await registry.executeTool(toolName, args, {
-      timeoutMs: Math.min(toolTimeoutMs, remainingMs),
+      timeoutMs,
       folderId: input.folderId,
       runId: input.runId,
       stepId: step.id,
@@ -653,7 +659,16 @@ export async function runAgentLoop(
 
     const finishedAt = Date.now();
     const latencyMs = finishedAt - startedAt;
-    if (execResult.errorCode === "TOOL_TIMEOUT") timedOutTool = toolName;
+    if (execResult.errorCode === "TOOL_TIMEOUT") {
+      // 以派发时的预算和实际触发的计时器归因，避免墙钟精度和并发工具收尾影响结果。
+      const actualLimit = execResult.timeoutMs ?? timeoutMs;
+      timeoutFailure ??= wallCapped && actualLimit === remainingMs
+        ? wallTimeout
+        : {
+            error: `工具 ${toolName} ${execResult.error ?? `调用超时（${actualLimit}ms）`}`,
+            errorCode: "TOOL_TIMEOUT",
+          };
+    }
     if (execResult.errorCode === "UNCERTAIN_SIDE_EFFECT") {
       const approval = pauseTool(step, args, {
         error: execResult.error ?? "请人工核对外部执行结果",
@@ -952,8 +967,7 @@ export async function runAgentLoop(
       };
     }
 
-    const wallExpired = Date.now() >= deadline;
-    if (wallExpired || timedOutTool) {
+    if (timeoutFailure || Date.now() >= deadline) {
       return {
         status: "failed",
         content: "",
@@ -962,9 +976,7 @@ export async function runAgentLoop(
         estimatedCostUsd,
         stepsExecuted,
         artifactPaths: state.artifactPaths,
-        error: wallExpired ? `Agent 执行超过最大时长限制（${maxWallTimeMs}ms）`
-          : `工具 ${timedOutTool} 调用超时（${toolTimeoutMs}ms）`,
-        errorCode: wallExpired ? "WALL_TIME_EXCEEDED" : "TOOL_TIMEOUT",
+        ...(timeoutFailure ?? wallTimeout),
       };
     }
 
